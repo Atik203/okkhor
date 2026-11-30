@@ -103,6 +103,7 @@ def score_guesses(targets: np.ndarray, guesses: list[list[int]]) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--lang", choices=sorted(LANGS), required=True)
+    parser.add_argument("--teacher", default="", help="override the model path (e.g. the KD student)")
     parser.add_argument("--samples", type=int, default=200_000)
     parser.add_argument("--context", type=int, default=8)
     parser.add_argument("--batch", type=int, default=3072)
@@ -113,6 +114,8 @@ def main() -> None:
     args = parser.parse_args()
 
     paths = dict(LANGS[args.lang])
+    if args.teacher:
+        paths["teacher"] = Path(args.teacher)
     if args.out:
         paths["out"] = Path(args.out)
 
