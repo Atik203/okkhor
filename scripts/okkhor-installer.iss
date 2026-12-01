@@ -56,7 +56,9 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Name: "startup"; Description: "Start Okkhor with Windows"; GroupDescription: "Shortcuts:"; Flags: unchecked
 
 [Files]
-Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+; The portable stage now bundles data\models; the installer installs those
+; into the user data home instead, so exclude the duplicate from {app}.
+Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "data\models\*,data\models"; Flags: recursesubdirs createallsubdirs ignoreversion
 Source: "{#ModelsDir}\onet-bn-i8.oknm"; DestDir: "{localappdata}\Okkhor\data\models"; Flags: ignoreversion
 Source: "{#ModelsDir}\onet-en-i8.oknm"; DestDir: "{localappdata}\Okkhor\data\models"; Flags: ignoreversion
 

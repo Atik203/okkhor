@@ -41,6 +41,7 @@ param(
   [string]$Version = '0.8.0',
   [string]$Target = 'x86_64-pc-windows-msvc',
   [string]$OutputDir,
+  [string]$ModelsDir,
   [switch]$SkipFonts,
   [switch]$SkipUi,
   [switch]$UiDynamicCrt,
@@ -323,6 +324,25 @@ try {
     else { Write-Host "Staged $($fonts.Count) font(s)." -ForegroundColor Green }
   } else {
     Write-Warning 'Fonts skipped; the artifact will have an empty fonts folder.'
+  }
+
+  # Optional all-in-one portable bundle: the daemon prefers
+  # `<root>\data\models\` over the user data home when it exists.
+  if ($ModelsDir) {
+    $modelsStage = Join-Path (Join-Path $StageDir 'data') 'models'
+    New-Item -ItemType Directory -Force -Path $modelsStage | Out-Null
+    $stagedModels = 0
+    foreach ($name in @('onet-bn-i8.oknm', 'onet-en-i8.oknm')) {
+      $source = Join-Path $ModelsDir $name
+      if (-not (Test-Path -LiteralPath $source)) { throw "Missing model: $source" }
+      $file = Get-Item -LiteralPath $source
+      if ($file.Length -lt 50MB) { throw "$name is too small (expected the int8 container)." }
+      $magic = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($source)[0..3])
+      if ($magic -ne 'OKNM') { throw "$name is not an OKNM container." }
+      Copy-Item -LiteralPath $source -Destination (Join-Path $modelsStage $name) -Force
+      $stagedModels++
+    }
+    Write-Host "Staged $stagedModels next-word model(s) in data\models." -ForegroundColor Green
   }
 
   $Licenses = Join-Path $StageDir 'LICENSES'

@@ -64,8 +64,25 @@ pub fn learning_path() -> Result<PathBuf, PathsError> {
 }
 
 /// Directory for the optional next-word models (`onet-bn-i8.oknm`, ...).
+///
+/// A portable folder may bundle them next to the engine
+/// (`<root>\data\models\`); that copy wins so the portable zip works without
+/// touching the user data home. Otherwise the daemon reads
+/// `<data home>\data\models\`. Missing models fall back to the bigram prior.
 pub fn models_dir() -> Result<PathBuf, PathsError> {
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(bundled) = bundled_models_dir_for(&executable)
+    {
+        return Ok(bundled);
+    }
     Ok(data_home()?.join("data").join("models"))
+}
+
+/// `<exe>\..\..\data\models` when it exists.
+fn bundled_models_dir_for(executable: &std::path::Path) -> Option<PathBuf> {
+    let root = executable.parent()?.parent()?;
+    let directory = root.join("data").join("models");
+    directory.is_dir().then_some(directory)
 }
 
 /// Resolve `<home>/runtime/ipc.token` (ADR 0012 §2).
@@ -208,5 +225,26 @@ mod tests {
         // No path (and no user name) may appear in the message.
         assert!(!error.contains("Users"));
         assert!(!error.contains(":\\"));
+    }
+
+    #[test]
+    fn bundled_models_next_to_the_engine_win() {
+        let root = std::env::temp_dir().join(format!(
+            "okkhor-models-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        let bin = root.join("bin");
+        let models = root.join("data").join("models");
+        std::fs::create_dir_all(&bin).expect("bin");
+        std::fs::create_dir_all(&models).expect("models");
+
+        let found = bundled_models_dir_for(&bin.join("okkhor-engine.exe"));
+        assert_eq!(found.as_deref(), Some(models.as_path()));
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }
