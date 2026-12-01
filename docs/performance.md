@@ -429,6 +429,31 @@ One live `gpt-6-luna` rewrite on the reference machine through the worker pipe:
 This is a single integration smoke test, not a latency benchmark. AI is opt-in
 and off the typing path; no keystroke budget includes this call.
 
+## 1B next-word student (0.10)
+
+`crates/okkhor-engine/tests/nextword_parity.rs` is an opt-in check. It parses
+the exported `OKNM` containers, compares their logits with the exporter's
+golden vectors, and times `predict` (full 200k softmax plus top-5). Run it with
+the fixtures outside the repository:
+
+```powershell
+$env:OKKHOR_NEXTWORD_MODELS = "target\nextword-models"
+cargo test --release -p okkhor-engine --test nextword_parity -- --nocapture
+```
+
+Observed on the development machine (release build, n = 200):
+
+| Model | File | Parse | predict p50 | p95 | p99 | max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bangla student | 326 MB | 152 ms | 20.0 ms | 21.0 ms | 22.0 ms | 22.1 ms |
+| English student | 323 MB | 138 ms | 20.2 ms | 21.6 ms | 23.4 ms | 28.8 ms |
+
+Correctness: top-1 id matches the golden export on every row, at least 4 of 5
+top-5 ids match, and the max logit is within 0.05. This is a Tier 3 idle hint,
+budgeted at 10-100 ms; it never runs on the keydown path. The numbers are from
+the dev machine, not the reference desktop, so re-run them there before a
+release claim.
+
 ## Release gates
 
 - No release if p99 keydown -> injection regresses by more than 10% without an

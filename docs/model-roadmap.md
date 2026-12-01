@@ -67,8 +67,22 @@ Measured on the 1g.18gb slice:
 The 0.10 program scales to **1B tokens per language** from licensed corpora
 (FineWeb-2 `ben_Beng`, FineWeb `sample-10BT`, Wikipedia) and trains a 768-d /
 6-layer teacher. The shipped artifact is a **distilled 512-d / 4-layer int8
-student**, target **180–220 MB**, within ~1.5 points top-1 of the teacher. No
-user text is used. See `docs/superpowers/analysis/0.10-training-runs.md`.
+student**.
+
+| Model | Top-1 | Top-5 | Size |
+| --- | ---: | ---: | ---: |
+| Bangla 1B teacher | 16.70 % | 33.67 % | 946 MB fp32 |
+| Bangla int8 student (KD) | 16.58 % | 32.95 % | 326 MB |
+| English 1B teacher | 19.60 % | 37.70 % | 946 MB fp32 |
+| English int8 student (KD) | 19.18 % | 36.83 % | 323 MB |
+
+Both students beat their bigram priors by 11-18 points on the pairs the prior
+can answer. The 180-220 MB target was not met because `OKNM` v1 stores
+`emb.weight` as f32 (205 MB on its own); f16 or int8 embeddings need a runtime
+and container change. Ghost hints are gated at top probability 0.25, where the
+1B student is right 43.0 % (Bangla) / 39.8 % (English) of the time on 24.5 % /
+29.2 % of commits. No user text is used. See
+`docs/superpowers/analysis/0.10-training-runs.md`.
 
 ### Global prior
 
@@ -454,3 +468,12 @@ Online:
 - a 100 MB transformer in the input path;
 - a custom crypto scheme for model or license signing;
 - federated learning before the local model is excellent.
+
+### Installing the optional models
+
+The portable zip stays small. The int8 students are published as separate
+assets (`onet-bn-i8.oknm`, `onet-en-i8.oknm`); run
+`scripts/install-nextword-models.ps1 -SourceDir <download dir>` to verify the
+OKNM magic and SHA-256, then copy them into `<data home>\data\models`. The
+daemon loads them on the next start and falls back to the bigram prior when
+either file is absent. No model bytes are committed to the repository.

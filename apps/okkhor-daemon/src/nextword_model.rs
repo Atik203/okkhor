@@ -12,16 +12,19 @@ use okkhor_core::Language;
 use okkhor_engine::nextword::{ModelError, NextWordModel, merge_next_words};
 use okkhor_learn::Smriti;
 
-/// Confidence gates from the 0.10 offline sweep: at these levels the hint is
-/// right roughly 39 % (Bangla) and 28 % (English) of the time.
+/// Confidence gates from the 1B-student hint sweep (`nextword-hint-sweep.py`,
+/// 200k held-out pairs per language): at 0.25 the top word is right 43.0 %
+/// (Bangla) and 39.8 % (English) of the time while still showing on 24.5 % /
+/// 29.2 % of commits. The older 0.12/0.15 gates showed roughly twice as often
+/// but were wrong about two times in three.
 ///
 /// Short context is a special case: after one committed word the model has
 /// almost nothing to condition on, so the same gate would hide nearly every
 /// hint. The gate is relaxed until the buffer fills.
 fn threshold(language: Language, context_len: usize) -> f32 {
     let base = match language {
-        Language::Bangla => 0.12,
-        Language::English => 0.15,
+        Language::Bangla => 0.25,
+        Language::English => 0.25,
     };
     match context_len {
         0..=1 => base * 0.35,
@@ -216,5 +219,13 @@ mod tests {
         let (models, failures) = Models::load(Path::new("Z:\\definitely-missing"));
         assert!(models.bangla.is_none());
         assert!(failures.is_empty());
+    }
+
+    #[test]
+    fn confidence_gate_matches_the_sweep() {
+        assert!((threshold(Language::Bangla, 8) - 0.25).abs() < 1e-6);
+        assert!((threshold(Language::English, 8) - 0.25).abs() < 1e-6);
+        assert!(threshold(Language::Bangla, 1) < threshold(Language::Bangla, 8));
+        assert!(threshold(Language::English, 3) < threshold(Language::English, 8));
     }
 }
