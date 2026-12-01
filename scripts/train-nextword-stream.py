@@ -413,7 +413,7 @@ def main() -> None:
     start_epoch = 0
     start_step = 0
     if args.resume and checkpoint.exists():
-        saved = torch.load(checkpoint, map_location=device, weights_only=False)
+        saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
         model.load_state_dict(saved["state"])
         optimizer.load_state_dict(saved["optimizer"])
         scaler.load_state_dict(saved["scaler"])
