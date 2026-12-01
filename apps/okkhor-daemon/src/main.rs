@@ -2200,6 +2200,12 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                 for (code, _error) in failures {
                     eprintln!("next-word model: {code}");
                 }
+                if loaded.bangla.is_some() {
+                    eprintln!("next-word model: bn ready");
+                }
+                if loaded.english.is_some() {
+                    eprintln!("next-word model: en ready");
+                }
                 let _ = models.set(loaded);
             });
         if spawned.is_err() {

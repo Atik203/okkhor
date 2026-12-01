@@ -1,7 +1,7 @@
 {
   "name": "okkhor-ui",
   "private": true,
-  "version": "0.9.13",
+  "version": "0.10.0",
   "type": "module",
   "description": "Okkhor settings UI (Tauri 2 + React 19). Separate process from the daemon; never touches settings.json directly.",
   "scripts": {
@@ -36,6 +36,7 @@
     "@testing-library/jest-dom": "^6.9.1",
     "@testing-library/react": "^16.0.1",
     "@testing-library/user-event": "^14.5.2",
+    "@types/node": "^24.0.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^4.3.3",
