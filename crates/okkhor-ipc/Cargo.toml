@@ -16,7 +16,7 @@ getrandom.workspace = true
 [target.'cfg(windows)'.dependencies]
 # Only the SDDL hardening in `sddl` needs this (owner-only pipe DACL,
 # ADR 0012 §2). Kept crate-local so no other crate gains the dependency.
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
