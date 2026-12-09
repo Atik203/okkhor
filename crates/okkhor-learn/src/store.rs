@@ -715,6 +715,15 @@ impl Smriti {
             .and_then(|key| inner.pairs.get(&key))
             .map_or(0.0, |stat| stat.count as f32);
         let pair_frequency = candidate.features.pair_frequency as f32 + pair_count;
+        // Exact-repeat bonus: the user has committed this very output for
+        // this exact roman input before. One previous pick must be able to
+        // beat the phonetic row's head start (and its accumulated global
+        // frequency), otherwise "the same banglish again" never learns.
+        let exact_repeat_bonus = if pair_count >= 1.0 {
+            0.75 * (pair_count / (pair_count + 1.0))
+        } else {
+            0.0
+        };
 
         let weights = &self.config.weights;
         let score = weights.base * candidate.features.base_score
@@ -724,7 +733,8 @@ impl Smriti {
             + weights.acceptance * acceptance
             - weights.correction * correction
             + weights.phonetic * candidate.features.phonetic_score
-            + weights.pair_frequency * pair_frequency.ln_1p();
+            + weights.pair_frequency * pair_frequency.ln_1p()
+            + exact_repeat_bonus;
 
         if score.is_finite() {
             score

@@ -3,6 +3,37 @@
 All notable changes to Okkhor are recorded here. The project follows Semantic
 Versioning once it reaches 1.0.
 
+## [1.0.1] - 2026-12-10
+
+### Added
+
+- **App-only update downloads.** When both next-word models are already
+  installed, the in-app updater (and the release page) offers app-only
+  installer/portable assets (~30 MB) that leave the models untouched. Fresh
+  installs still get the all-in-one assets.
+- **Portable self-update.** The portable track now downloads, verifies,
+  extracts, swaps its own folder after exit, and restarts — no manual
+  extract-over step.
+- **Collapse button on the quick bar** (right of the + button), and a
+  mode-aware collapsed orb that expands on click.
+- CI payload gate: UI builds fail if a build input contains remote-code
+  patterns or implausible long lines.
+
+### Fixed
+
+- **Settings intermittently did not open** from the tray or quick bar: the
+  show signal raced listener registration. The daemon now retries the signal
+  after launching the UI, listeners register first in UI setup, second
+  launches retry, and the fresh-launch path uses the native visibility
+  fallback.
+- **Repeated banglish choices rank first more reliably:** an exact-repeat
+  bonus in Smriti scoring, so one previous pick for the same roman input can
+  beat the phonetic row's head start.
+- **Rejected English completions demote the offered word**, and plain English
+  words finalized with Space now feed learning like Tab completions do.
+- `main` branch protection: force pushes and deletions blocked (admins keep
+  an emergency bypass); CI checks required.
+
 ## [1.0.0] - 2026-12-10
 
 ### Added

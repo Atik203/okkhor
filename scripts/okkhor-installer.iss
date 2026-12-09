@@ -59,8 +59,10 @@ Name: "startup"; Description: "Start Okkhor with Windows"; GroupDescription: "Sh
 ; The portable stage now bundles data\models; the installer installs those
 ; into the user data home instead, so exclude the duplicate from {app}.
 Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "data\models\*,data\models"; Flags: recursesubdirs createallsubdirs ignoreversion
+#ifndef WithoutModels
 Source: "{#ModelsDir}\onet-bn-i8.oknm"; DestDir: "{localappdata}\Okkhor\data\models"; Flags: ignoreversion
 Source: "{#ModelsDir}\onet-en-i8.oknm"; DestDir: "{localappdata}\Okkhor\data\models"; Flags: ignoreversion
+#endif
 
 [Icons]
 Name: "{group}\Okkhor"; Filename: "{app}\Okkhor.exe"

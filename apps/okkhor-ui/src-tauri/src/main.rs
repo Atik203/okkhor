@@ -875,6 +875,11 @@ pub struct UpdateInfo {
     pub body: String,
     pub installer: Option<UpdateAsset>,
     pub portable: Option<UpdateAsset>,
+    /// App-only variants (no model containers) for users who already have
+    /// the models installed: a fraction of the download size.
+    pub installer_app: Option<UpdateAsset>,
+    pub portable_app: Option<UpdateAsset>,
+    pub models_present: bool,
     /// `"installer"` when running from the per-user install directory,
     /// otherwise `"portable"`.
     pub install_kind: String,
@@ -1010,8 +1015,47 @@ fn parse_release(value: &serde_json::Value) -> Result<UpdateInfo, UiError> {
             .to_owned(),
         installer: pick("-win64-setup.exe"),
         portable: pick("-win64-portable.zip"),
+        installer_app: pick("-win64-setup-app.exe"),
+        portable_app: pick("-win64-portable-app.zip"),
+        models_present: models_present(),
         install_kind: install_kind().to_owned(),
     })
+}
+
+/// Whether both next-word containers are already on this machine (installer:
+/// the data home; portable: the bundled `data\models` folder). Only then is
+/// the app-only download safe — it never deletes existing models.
+fn models_present() -> bool {
+    let dir = if install_kind() == "installer" {
+        std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .map(|base| base.join("Okkhor").join("data").join("models"))
+    } else {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|root| root.join("data").join("models")))
+    };
+    let Some(dir) = dir else {
+        return false;
+    };
+    ["onet-bn-i8.oknm", "onet-en-i8.oknm"]
+        .iter()
+        .all(|name| dir.join(name).metadata().is_ok_and(|m| m.len() > 1_000_000))
+}
+
+/// Choose the download asset: app-only when the models are already here,
+/// the full all-in-one asset otherwise.
+fn pick_asset(info: &UpdateInfo) -> Option<UpdateAsset> {
+    if info.install_kind == "installer" {
+        if info.models_present && info.installer_app.is_some() {
+            return info.installer_app.clone();
+        }
+        info.installer.clone()
+    } else if info.models_present && info.portable_app.is_some() {
+        info.portable_app.clone()
+    } else {
+        info.portable.clone()
+    }
 }
 
 /// Download one release asset with `curl.exe`, reporting progress through the
@@ -1123,12 +1167,8 @@ fn install_update_blocking(app: &AppHandle) -> Result<String, UiError> {
         return Ok("Already up to date.".to_owned());
     }
     let kind = info.install_kind.clone();
-    let asset = if kind == "installer" {
-        info.installer.clone()
-    } else {
-        info.portable.clone()
-    }
-    .ok_or_else(update_error)?;
+    let asset = pick_asset(&info).ok_or_else(update_error)?;
+    let app_only = asset.name.contains("-app.");
     let sums_asset = release
         .get("assets")
         .and_then(|item| item.as_array())
@@ -1172,16 +1212,79 @@ fn install_update_blocking(app: &AppHandle) -> Result<String, UiError> {
     }
 
     if kind == "portable" {
-        // A portable folder cannot replace itself mid-run: hand the user the
-        // verified zip and let them extract it over the old folder.
-        let _ = std::process::Command::new("explorer.exe")
-            .arg("/select,")
-            .arg(&destination)
-            .spawn();
+        // Self-update a portable folder: extract beside the data home, then a
+        // detached swap script waits for this process (and the engine) to
+        // exit, copies the new files over the folder, and restarts Okkhor.
+        // An app-only zip has no models inside, so bundled models survive.
+        let root = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|path| path.to_path_buf()))
+            .ok_or_else(update_error)?;
+        let staging = base.join("extracted");
+        let _ = std::fs::remove_dir_all(&staging);
+        std::fs::create_dir_all(&staging).map_err(|_| update_error())?;
+        {
+            use std::os::windows::process::CommandExt as _;
+            let status = std::process::Command::new("tar.exe")
+                .args(["-xf"])
+                .arg(&destination)
+                .arg("-C")
+                .arg(&staging)
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .status()
+                .map_err(|_| update_error())?;
+            if !status.success() {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(update_error());
+            }
+        }
+        let script_path = base.join("swap-update.ps1");
+        let script: &str =
+            "param([string]$Staging,[string]$Root,[switch]$KeepModels)\n\
+             Start-Sleep -Seconds 1\n\
+             $engine = Join-Path $Root 'bin\\okkhor-engine.exe'\n\
+             if (Test-Path $engine) { & $engine shutdown 2>$null }\n\
+             for ($i = 0; $i -lt 60; $i++) { if (-not (Get-Process Okkhor,okkhor-engine -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 250 }\n\
+             Get-ChildItem -LiteralPath $Staging -Force | ForEach-Object {\n\
+               if ($KeepModels -and $_.Name -eq 'data') {\n\
+                 Get-ChildItem -LiteralPath $_.FullName -Force | Where-Object Name -ne 'models' | Copy-Item -Recurse -Force -Destination (Join-Path $Root 'data')\n\
+               } else {\n\
+                 Copy-Item -LiteralPath $_.FullName -Destination $Root -Recurse -Force\n\
+               }\n\
+             }\n\
+             Remove-Item -Recurse -Force -LiteralPath $Staging -ErrorAction SilentlyContinue\n\
+             Start-Process (Join-Path $Root 'Okkhor.exe') -ArgumentList '--quickbar'\n\
+             Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n";
+        std::fs::write(&script_path, script).map_err(|_| update_error())?;
+        {
+            use std::os::windows::process::CommandExt as _;
+            let mut command = std::process::Command::new("powershell.exe");
+            command
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script_path)
+                .args([
+                    "-Staging",
+                    &staging.to_string_lossy(),
+                    "-Root",
+                    &root.to_string_lossy(),
+                ])
+                .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            if app_only {
+                command.arg("-KeepModels");
+            }
+            command.spawn().map_err(|_| update_error())?;
+        }
+        app.exit(0);
         return Ok(
-            "Downloaded and verified. Close Okkhor, extract the zip over your \
-             Okkhor folder, then start it again. Your words and learning stay \
-             on this PC either way."
+            "Downloaded and verified. Okkhor will close, update itself, and \
+             restart. Your words and learning stay on this PC."
                 .to_owned(),
         );
     }
@@ -1215,7 +1318,47 @@ fn install_update_blocking(app: &AppHandle) -> Result<String, UiError> {
 
 #[cfg(test)]
 mod update_tests {
-    use super::parse_version;
+    use super::{parse_release, parse_version, pick_asset};
+
+    fn fake_release() -> serde_json::Value {
+        serde_json::json!({
+            "tag_name": "v9.9.9",
+            "name": "Okkhor 9.9.9",
+            "published_at": "2026-12-10T00:00:00Z",
+            "html_url": "https://example.invalid/r",
+            "body": "",
+            "assets": [
+                {"name": "Okkhor-9.9.9-win64-setup.exe", "size": 300, "browser_download_url": "https://example.invalid/full.exe"},
+                {"name": "Okkhor-9.9.9-win64-setup-app.exe", "size": 30, "browser_download_url": "https://example.invalid/app.exe"},
+                {"name": "Okkhor-9.9.9-win64-portable.zip", "size": 310, "browser_download_url": "https://example.invalid/full.zip"},
+                {"name": "Okkhor-9.9.9-win64-portable-app.zip", "size": 35, "browser_download_url": "https://example.invalid/app.zip"}
+            ]
+        })
+    }
+
+    #[test]
+    fn app_only_assets_are_preferred_when_models_present() {
+        let mut info = parse_release(&fake_release()).expect("parses");
+        assert!(info.installer.is_some() && info.installer_app.is_some());
+        // Test binaries run from a non-install directory: portable track.
+        info.install_kind = "installer".to_owned();
+        info.models_present = true;
+        assert_eq!(
+            pick_asset(&info).expect("asset").name,
+            "Okkhor-9.9.9-win64-setup-app.exe"
+        );
+        info.models_present = false;
+        assert_eq!(
+            pick_asset(&info).expect("asset").name,
+            "Okkhor-9.9.9-win64-setup.exe"
+        );
+        info.install_kind = "portable".to_owned();
+        info.models_present = true;
+        assert_eq!(
+            pick_asset(&info).expect("asset").name,
+            "Okkhor-9.9.9-win64-portable-app.zip"
+        );
+    }
 
     #[test]
     fn versions_parse_and_compare() {
@@ -1445,10 +1588,19 @@ fn main() {
             Ok(guard) => Some(guard),
             Err(SingleInstanceError::AlreadyRunning) => {
                 let args: Vec<String> = std::env::args().collect();
-                if quickbar::is_quickbar_launch(&args) {
-                    let _ = okkhor_win::signal_quickbar_show();
-                } else {
-                    let _ = okkhor_win::signal_settings_show();
+                // Retry briefly: the running process may still be creating
+                // its listener (fresh start), and an auto-reset event signal
+                // sent before the object exists is simply lost.
+                for _ in 0..20 {
+                    let signalled = if quickbar::is_quickbar_launch(&args) {
+                        okkhor_win::signal_quickbar_show()
+                    } else {
+                        okkhor_win::signal_settings_show()
+                    };
+                    if signalled {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 return;
             }
@@ -1463,6 +1615,21 @@ fn main() {
             // are applied below. Exactly one show path runs per launch.
             let args: Vec<String> = std::env::args().collect();
             let bar_only = quickbar::is_quickbar_launch(&args);
+            // Show listeners first: a tray click in the first moments after
+            // launch must find a waiter, not race an auto-reset event that
+            // nobody has created yet (the intermittent "Settings does not
+            // open" bug).
+            #[cfg(windows)]
+            {
+                let handle = app.handle().clone();
+                let _ = okkhor_win::spawn_quickbar_show_listener(move || {
+                    let _ = handle.emit("okkhor:quickbar-show", ());
+                });
+                let handle = app.handle().clone();
+                let _ = okkhor_win::spawn_settings_show_listener(move || {
+                    let _ = show_main_at(&handle, "/settings");
+                });
+            }
             if bar_only {
                 // Bar-only launch: style + position first, then show the bar
                 // without activating. `main` is never shown.
@@ -1493,9 +1660,16 @@ fn main() {
                     });
                 }
             } else {
-                // Settings launch: `main` shows and focuses normally …
+                // Settings launch: `main` shows and focuses normally. The
+                // native foreground call matters here too: Tauri's show()
+                // can no-op for a window created hidden at startup.
                 if let Some(main) = app.get_webview_window("main") {
+                    let _ = main.unminimize();
                     let _ = main.show();
+                    #[cfg(windows)]
+                    if let Ok(hwnd) = main.hwnd() {
+                        okkhor_win::show_window_foreground(hwnd);
+                    }
                     let _ = main.set_focus();
                 }
                 // … and the bar follows the `quickbar_visible` setting,
@@ -1536,19 +1710,6 @@ fn main() {
             // The quick bar can be hidden to the tray while this process keeps
             // running. The daemon signals a session-local event; forward it to
             // the bar webview, which shows itself no-activate on receipt.
-            #[cfg(windows)]
-            {
-                let handle = app.handle().clone();
-                let _ = okkhor_win::spawn_quickbar_show_listener(move || {
-                    let _ = handle.emit("okkhor:quickbar-show", ());
-                });
-                // Tray Settings, a second shortcut, or `daemon --ui` shows the
-                // existing window instead of starting another UI process.
-                let handle = app.handle().clone();
-                let _ = okkhor_win::spawn_settings_show_listener(move || {
-                    let _ = show_main_at(&handle, "/settings");
-                });
-            }
             {
                 let handle = app.handle().clone();
                 let _ = okkhor_win::spawn_state_change_listener(move || {

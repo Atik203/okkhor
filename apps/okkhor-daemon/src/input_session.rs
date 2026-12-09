@@ -704,6 +704,60 @@ mod tests {
         InputSession::new(default_engine(Arc::new(Smriti::new())))
     }
 
+    #[test]
+    fn repeated_banglish_choice_ranks_first() {
+        let smriti = Arc::new(Smriti::new());
+        for _ in 0..5 {
+            smriti.observe(okkhor_learn::LearningEvent::TransliterationCommitted {
+                roman_input: "bhalo".to_owned(),
+                output: "ভালো".to_owned(),
+                language: okkhor_core::Language::Bangla,
+                previous_word: None,
+                timestamp_ms: 1_000,
+            });
+        }
+        let mut session = InputSession::new(default_engine(smriti));
+        type_text(&mut session, "bhalo");
+        assert_eq!(
+            session.candidates().first().map(String::as_str),
+            Some("ভালো"),
+            "candidates: {:?}",
+            session.candidates()
+        );
+    }
+
+    #[test]
+    fn repeated_non_phonetic_choice_ranks_first() {
+        // The user keeps overriding the phonetic row with the shorter word:
+        // after picking it, that choice must win for the same banglish.
+        let smriti = Arc::new(Smriti::new());
+        for _ in 0..2 {
+            smriti.observe(okkhor_learn::LearningEvent::TransliterationCommitted {
+                roman_input: "bhalo".to_owned(),
+                output: "ভাল".to_owned(),
+                language: okkhor_core::Language::Bangla,
+                previous_word: None,
+                timestamp_ms: 1_000,
+            });
+            smriti.observe(okkhor_learn::LearningEvent::SuggestionAccepted {
+                word: "ভাল".to_owned(),
+                language: okkhor_core::Language::Bangla,
+                previous_word: None,
+                timestamp_ms: 1_000,
+                rank: 1,
+                auto_top: Some("ভালো".to_owned()),
+            });
+        }
+        let mut session = InputSession::new(default_engine(smriti));
+        type_text(&mut session, "bhalo");
+        assert_eq!(
+            session.candidates().first().map(String::as_str),
+            Some("ভাল"),
+            "candidates: {:?}",
+            session.candidates()
+        );
+    }
+
     fn type_text<P: SuggestionProvider>(session: &mut InputSession<P>, text: &str) {
         for byte in text.bytes() {
             assert!(session.push_letter(byte), "letter {byte} accepted");

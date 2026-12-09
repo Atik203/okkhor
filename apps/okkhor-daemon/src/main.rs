@@ -2889,6 +2889,40 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                                 session.english_suggestions(prefix, limit)
                             });
                         } else {
+                            // Space/Enter finalizes the typed token as-is.
+                            // When a different completion was offered, that is
+                            // a rejection: teach it as one correction so the
+                            // offered word sinks for this user. Otherwise the
+                            // typed word itself is the commit to learn from —
+                            // plain English typing (the common case) must
+                            // feed Smriti exactly like a Tab completion does.
+                            if matches!(other, VK_SPACE | VK_RETURN) && !english.token().is_empty()
+                            {
+                                let typed = english.token().to_owned();
+                                if let Some((offered, rejected_typed)) = english.rejected()
+                                    && learning_enabled
+                                {
+                                    let event = LearningEvent::Correction {
+                                        from: offered,
+                                        to: rejected_typed,
+                                        language: Language::English,
+                                        timestamp_ms: now_ms(),
+                                    };
+                                    if learn_tx.try_send(event).is_err() {
+                                        learn_dropped.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                } else {
+                                    emit_english_commit(
+                                        &learn_tx,
+                                        &learn_dropped,
+                                        learning_enabled,
+                                        &typed,
+                                        english_previous.take(),
+                                    );
+                                }
+                                recent.push(&typed);
+                                english_previous = Some(typed);
+                            }
                             english.reset();
                         }
                     }
@@ -3340,13 +3374,35 @@ fn toggle_capture(
 /// Launch the settings UI next to the daemon (tray Settings, `daemon --ui`).
 /// A missing UI shows a tray balloon and logs one allowlisted code — never a
 /// user path.
+/// Re-send a show signal while a just-launched UI process is still starting.
+/// The named event only exists once the UI creates it in setup; signalling
+/// exactly once raced listener registration, so a tray click sometimes did
+/// nothing at all. Showing is idempotent, so retrying is harmless.
+#[cfg(windows)]
+fn signal_show_with_retry(signal: fn() -> bool) {
+    let spawned = std::thread::Builder::new()
+        .name("okkhor-show-retry".to_owned())
+        .spawn(move || {
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if signal() {
+                    return;
+                }
+            }
+        });
+    debug_assert!(spawned.is_ok());
+}
+
 #[cfg(windows)]
 fn show_quick_bar(tray: &okkhor_win::TrayIcon, logger: &logging::Logger) {
     if okkhor_win::signal_quickbar_show() {
         return;
     }
     match crate::ipc::launch_quickbar_ui() {
-        Ok(()) => logger.info(logging::Scope::Ipc, "quickbar_launch"),
+        Ok(()) => {
+            logger.info(logging::Scope::Ipc, "quickbar_launch");
+            signal_show_with_retry(okkhor_win::signal_quickbar_show);
+        }
         Err(crate::ipc::UiLaunchError::NotFound) => {
             logger.error(logging::Scope::Ipc, "ui_missing", None);
             tray.show_balloon("Okkhor", "Quick bar UI was not found next to the daemon");
@@ -3366,7 +3422,10 @@ fn open_settings_ui(tray: &okkhor_win::TrayIcon, logger: &logging::Logger) {
         return;
     }
     match crate::ipc::launch_ui() {
-        Ok(()) => logger.error(logging::Scope::Ipc, "ui_launch", None),
+        Ok(()) => {
+            logger.error(logging::Scope::Ipc, "ui_launch", None);
+            signal_show_with_retry(okkhor_win::signal_settings_show);
+        }
         Err(crate::ipc::UiLaunchError::NotFound) => {
             logger.error(logging::Scope::Ipc, "ui_missing", None);
             tray.show_balloon("Okkhor", "Settings UI was not found next to the daemon");

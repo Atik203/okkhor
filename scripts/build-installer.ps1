@@ -14,7 +14,8 @@ param(
   [string]$StageDir = "",
   [string]$ModelsDir = "",
   [string]$OutputDir = "",
-  [string]$Iscc = ""
+  [string]$Iscc = "",
+  [switch]$WithoutModels
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,14 +34,14 @@ foreach ($required in @(
   }
 }
 
-foreach ($model in @('onet-bn-i8.oknm', 'onet-en-i8.oknm')) {
+if (-not $WithoutModels) { foreach ($model in @('onet-bn-i8.oknm', 'onet-en-i8.oknm')) {
   $path = Join-Path $ModelsDir $model
   if (-not (Test-Path -LiteralPath $path)) { throw "Missing model: $path" }
   $file = Get-Item -LiteralPath $path
   if ($file.Length -lt 50MB) { throw "$model is too small (expected the int8 container)." }
   $magic = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path)[0..3])
   if ($magic -ne 'OKNM') { throw "$model is not an OKNM container." }
-}
+} }
 
 if (-not $Iscc) {
   $candidates = @(
@@ -55,7 +56,10 @@ if (-not $Iscc) {
 }
 
 $iss = Join-Path $PSScriptRoot 'okkhor-installer.iss'
+$defineArgs = @()
+if ($WithoutModels) { $defineArgs += '/DWithoutModels=1' }
 & $Iscc `
+  $defineArgs `
   "/DVersion=$Version" `
   "/DStageDir=$StageDir" `
   "/DModelsDir=$ModelsDir" `

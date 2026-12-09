@@ -71,6 +71,9 @@ export interface UpdateInfo {
   body: string;
   installer: UpdateAsset | null;
   portable: UpdateAsset | null;
+  installer_app: UpdateAsset | null;
+  portable_app: UpdateAsset | null;
+  models_present: boolean;
   install_kind: "installer" | "portable";
 }
 

@@ -1,4 +1,4 @@
-Okkhor 1.0.0 - Windows 11 x64 portable
+Okkhor 1.0.1 - Windows 11 x64 portable
 ===========================================
 
 This is an UNSIGNED beta unless the release owner signed it with a trusted
@@ -194,7 +194,7 @@ Bijoy note: Bijoy output is ANSI text meant for documents that use the
 SutonnyMJ font. A browser tab or modern editor without SutonnyMJ shows Latin
 letters; use Unicode there.
 
-1.0.0 highlights:
+1.0.1 highlights:
 - No console window at startup: the engine now runs windowless from every
   launch path (tray, autostart, installer, portable folder).
 - Shortcuts never raise the popup: Ctrl/Alt/Win chords (Ctrl+S, Ctrl+Tab,
@@ -227,7 +227,7 @@ letters; use Unicode there.
 
 9. VERSION IDENTITY
 -------------------
-`.\bin\okkhor-engine.exe --version` must print `okkhor 1.0.0`, matching
+`.\bin\okkhor-engine.exe --version` must print `okkhor 1.0.1`, matching
 BUILD-INFO.json and the folder name. If it does not, stop and rebuild from the
 tag.
 

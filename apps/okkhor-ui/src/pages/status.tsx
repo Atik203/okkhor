@@ -115,11 +115,17 @@ function UpdateCard({ currentVersion }: { currentVersion: string }) {
         {info?.update_available ? (
           <p className="text-sm text-neutral-600 dark:text-neutral-300">
             Version {info.latest_version} is available
-            {info.install_kind === "installer" && info.installer
-              ? ` (${formatSize(info.installer.size)})`
-              : info.portable
-                ? ` (${formatSize(info.portable.size)})`
-                : ""}
+            {(() => {
+              const asset =
+                info.install_kind === "installer"
+                  ? info.models_present && info.installer_app
+                    ? info.installer_app
+                    : info.installer
+                  : info.models_present && info.portable_app
+                    ? info.portable_app
+                    : info.portable;
+              return asset ? ` (${formatSize(asset.size)})` : "";
+            })()}
             . Updating keeps your learned words, settings and models on this PC.
           </p>
         ) : info && !info.update_available ? (

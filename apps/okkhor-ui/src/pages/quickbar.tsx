@@ -7,6 +7,7 @@ import {
   getCurrentWindow,
 } from "@tauri-apps/api/window";
 import {
+  ChevronRight,
   Languages,
   Pause,
   Play,
@@ -525,7 +526,11 @@ export default function QuickbarPage() {
   const needsDaemon = !available;
 
   if (collapsed) {
-    // 44x44 orb: the ring is the drag surface, the 36px button expands.
+    // 44x44 orb: the ring is the drag surface; the button fills the orb so a
+    // click anywhere on it expands the bar again. The glyph mirrors the
+    // current mode, with a dot while capture is paused.
+    const orbBangla = snapshot?.input_mode !== "english";
+    const orbPaused = snapshot?.paused ?? false;
     return (
       <div
         className="relative flex h-[44px] w-[44px] items-center justify-center overflow-hidden"
@@ -533,7 +538,7 @@ export default function QuickbarPage() {
       >
         <div
           aria-hidden="true"
-          className="absolute inset-0 touch-none rounded-full"
+          className="absolute inset-0 touch-none rounded-full ring-1 ring-black/10 dark:ring-white/15"
           onPointerDown={barDrag.begin}
           onPointerMove={barDrag.move}
           onPointerUp={barDrag.end}
@@ -542,16 +547,24 @@ export default function QuickbarPage() {
         <button
           type="button"
           aria-label="Expand quick bar"
-          title="Expand quick bar (or double-click)"
+          title="Expand quick bar"
           onClick={() => void expand.mutate()}
           onDoubleClick={() => void expand.mutate()}
           className={cn(
-            "flex size-9 items-center justify-center rounded-full text-sm font-bold text-white",
-            "bg-teal-700 shadow-lg transition hover:bg-teal-600 active:scale-95",
-            "dark:bg-teal-600 dark:hover:bg-teal-500",
+            "relative flex size-11 items-center justify-center rounded-full text-sm font-bold text-white",
+            "shadow-lg transition hover:brightness-110 active:scale-95",
+            orbBangla
+              ? "bg-teal-700 dark:bg-teal-600"
+              : "bg-neutral-700 dark:bg-neutral-600",
           )}
         >
-          <span aria-hidden="true">অ</span>
+          <span aria-hidden="true">{orbBangla ? "অ" : "EN"}</span>
+          {orbPaused ? (
+            <span
+              aria-hidden="true"
+              className="absolute right-1 top-1 size-2 rounded-full bg-amber-400 ring-1 ring-black/20"
+            />
+          ) : null}
         </button>
       </div>
     );
@@ -648,6 +661,12 @@ export default function QuickbarPage() {
         onPointerUp={barDrag.end}
         onPointerCancel={barDrag.cancel}
       />
+      <IconButton
+        title="Collapse quick bar"
+        onClick={() => void collapse.mutate()}
+      >
+        <ChevronRight aria-hidden="true" />
+      </IconButton>
       <IconButton
         title="Open settings"
         onClick={() => void openSettings.mutate()}

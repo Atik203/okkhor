@@ -72,6 +72,22 @@ impl EnglishSession {
         !self.suggestions.is_empty()
     }
 
+    /// The demotion signal when the user finalizes the typed token as-is
+    /// (Space/punctuation) while a different completion was offered:
+    /// `(offered, typed)`. `None` after an arrow preview, because then the
+    /// document already holds the offered word — that is an accept, not a
+    /// rejection.
+    pub fn rejected(&self) -> Option<(String, String)> {
+        if !self.is_visible() || self.preview_len > 0 || self.token.is_empty() {
+            return None;
+        }
+        let offered = self.suggestions.get(self.selected)?;
+        if *offered == self.token {
+            return None;
+        }
+        Some((offered.clone(), self.token.clone()))
+    }
+
     /// Append one ASCII letter and refresh the list. `suggest` is the engine
     /// query; the caller passes a closure so this module stays platform-free.
     pub fn push_letter(
@@ -277,6 +293,27 @@ mod tests {
         // Typing after a preview continues from the previewed word.
         session.push_letter(b's', 8, 1, fake(&["helds"]));
         assert_eq!(session.token(), "helds");
+    }
+
+    #[test]
+    fn finalizing_the_typed_token_reports_the_rejected_offer() {
+        let mut session = EnglishSession::new();
+        for letter in *b"hel" {
+            session.push_letter(letter, 8, 1, fake(&["hello", "help"]));
+        }
+        assert_eq!(
+            session.rejected(),
+            Some(("hello".to_owned(), "hel".to_owned())),
+            "Space on the typed token rejects the offered completion"
+        );
+
+        // After an arrow preview the document holds the offered word, so
+        // finalizing is an accept, not a rejection.
+        session.preview_selection(1);
+        assert_eq!(session.rejected(), None);
+
+        session.reset();
+        assert_eq!(session.rejected(), None);
     }
 
     #[test]

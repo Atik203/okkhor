@@ -193,6 +193,20 @@ describe("quick bar", () => {
     ).toBeInTheDocument();
   });
 
+  test("collapse button beside settings collapses the bar", async () => {
+    mockOnline();
+    renderPage();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Collapse quick bar" }),
+    );
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("quickbar_collapse"),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Expand quick bar" }),
+    ).toBeInTheDocument();
+  });
+
   test("settings button opens the settings window", async () => {
     mockOnline();
     renderPage();
@@ -300,7 +314,7 @@ describe("quick bar", () => {
     fireEvent.pointerDown(handle, { button: 0, isPrimary: true });
     expect(startResizeMock).toHaveBeenCalledWith("East");
   });
-  test("bar exposes only the six typing-surface controls", async () => {
+  test("bar exposes only the seven typing-surface controls", async () => {
     mockOnline();
     const { container } = renderPage();
     await screen.findByRole("toolbar", { name: "Okkhor quick bar" });
@@ -311,6 +325,7 @@ describe("quick bar", () => {
       "Switch to English",
       "Pause capture",
       "Add a word",
+      "Collapse quick bar",
       "Open settings",
       "Exit Okkhor",
     ]);
@@ -346,7 +361,7 @@ describe("quick bar", () => {
     expect(ring?.className).toContain("w-[44px]");
     expect(ring?.className).toContain("h-[44px]");
     expect(ring?.className).toContain("overflow-hidden");
-    expect(orb.className).toContain("size-9");
+    expect(orb.className).toContain("size-11");
   });
 
   test("quickbar canvas lock constrains html/body without scrollbars", async () => {
