@@ -1,4 +1,4 @@
-Okkhor 1.0.1 - Windows 11 x64 portable
+Okkhor 1.0.2 - Windows 11 x64 portable
 ===========================================
 
 This is an UNSIGNED beta unless the release owner signed it with a trusted
@@ -227,7 +227,7 @@ letters; use Unicode there.
 
 9. VERSION IDENTITY
 -------------------
-`.\bin\okkhor-engine.exe --version` must print `okkhor 1.0.1`, matching
+`.\bin\okkhor-engine.exe --version` must print `okkhor 1.0.2`, matching
 BUILD-INFO.json and the folder name. If it does not, stop and rebuild from the
 tag.
 

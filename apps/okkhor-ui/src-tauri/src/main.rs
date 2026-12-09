@@ -618,12 +618,37 @@ async fn quickbar_toggle_pause() -> Result<QuickbarState, UiError> {
     }
 }
 
+/// The `main` window, recreated from config when it no longer exists.
+///
+/// Closing Settings used to destroy the window outright (no close handler),
+/// after which every tray/quick-bar "Settings" click signalled a running UI
+/// process whose main window was gone — the signal succeeded, the show did
+/// nothing, and the error was swallowed. Close now hides (see the
+/// `on_window_event` handler in `main`), and this recreation covers any
+/// other path that can lose the window (crash, future destroy calls).
+fn ensure_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, UiError> {
+    if let Some(window) = app.get_webview_window("main") {
+        return Ok(window);
+    }
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .cloned()
+        .ok_or_else(UiError::internal)?;
+    tauri::WebviewWindowBuilder::from_config(app, &config)
+        .map_err(|_| UiError::internal())?
+        .build()
+        .map_err(|_| UiError::internal())
+}
+
 /// Show the main window and navigate it to `route`. The bar itself
 /// never activates: only `main` is shown and focused here.
 fn show_main_at(app: &AppHandle, route: &str) -> Result<(), UiError> {
-    let Some(main) = app.get_webview_window("main") else {
-        return Err(UiError::internal());
-    };
+    let recreated = app.get_webview_window("main").is_none();
+    let main = ensure_main_window(app)?;
     // Show and navigate even if Windows refuses the focus request: the
     // foreground lock can reject `set_focus` from a no-activate window, and
     // failing here left the settings click doing nothing at all.
@@ -638,6 +663,19 @@ fn show_main_at(app: &AppHandle, route: &str) -> Result<(), UiError> {
     }
     main.emit("okkhor:navigate", route)
         .map_err(|_| UiError::internal())?;
+    if recreated {
+        // A fresh window's webview registers its navigate listener during
+        // page load; repeat once so the route lands even when the first
+        // emit raced the listener.
+        let app = app.clone();
+        let route = route.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("okkhor-navigate-retry".to_owned())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                let _ = app.emit("okkhor:navigate", route);
+            });
+    }
     Ok(())
 }
 
@@ -1609,6 +1647,18 @@ fn main() {
     };
 
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            // Closing Settings hides it instead of destroying the window.
+            // The process stays alive for the quick bar and tray; destroying
+            // `main` left every later tray/quick-bar Settings click
+            // signalling a window that no longer existed.
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             // Both windows start `visible: false` in `tauri.conf.json`, so no
             // frame can show — and no window can activate — before its styles

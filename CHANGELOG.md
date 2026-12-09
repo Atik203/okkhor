@@ -3,6 +3,17 @@
 All notable changes to Okkhor are recorded here. The project follows Semantic
 Versioning once it reaches 1.0.
 
+## [1.0.2] - 2026-12-10
+
+### Fixed
+
+- **Settings window reopens reliably.** Closing Settings destroyed the
+  window, so later tray/quick-bar clicks signalled a running UI process
+  whose main window no longer existed and nothing appeared. Closing now
+  hides the window (the process stays alive for the quick bar), and the show
+  path recreates the window from config if it is ever missing, re-emitting
+  the navigation so a recreated window lands on the right page.
+
 ## [1.0.1] - 2026-12-10
 
 ### Added

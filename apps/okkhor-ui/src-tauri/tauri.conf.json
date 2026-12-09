@@ -1,6 +1,6 @@
 {
   "productName": "Okkhor",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "identifier": "app.okkhor.ui",
   "build": {
     "frontendDist": "../dist",
