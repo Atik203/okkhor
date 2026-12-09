@@ -5,8 +5,8 @@
   "type": "module",
   "description": "Okkhor settings UI (Tauri 2 + React 19). Separate process from the daemon; never touches settings.json directly.",
   "scripts": {
-    "dev": "node init && vite",
-    "build": "node init && tsc --noEmit && vite build",
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
