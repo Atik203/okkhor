@@ -40,7 +40,15 @@ pub struct SmritiConfig {
     pub max_words: usize,
     pub max_pairs: usize,
     pub max_bigrams: usize,
+    /// Two-word-context patterns. Defaults when an older serialized config
+    /// has no such field.
+    #[serde(default = "default_max_trigrams")]
+    pub max_trigrams: usize,
     pub weights: RankingWeights,
+}
+
+fn default_max_trigrams() -> usize {
+    200_000
 }
 
 impl Default for SmritiConfig {
@@ -50,6 +58,7 @@ impl Default for SmritiConfig {
             max_words: 50_000,
             max_pairs: 100_000,
             max_bigrams: 200_000,
+            max_trigrams: default_max_trigrams(),
             weights: RankingWeights::default(),
         }
     }
@@ -72,6 +81,11 @@ impl SmritiConfig {
         if self.max_bigrams == 0 {
             return Err(ConfigError::NotPositive {
                 field: "max_bigrams",
+            });
+        }
+        if self.max_trigrams == 0 {
+            return Err(ConfigError::NotPositive {
+                field: "max_trigrams",
             });
         }
 

@@ -9,7 +9,12 @@ use crate::config::{ConfigError, SmritiConfig};
 use crate::event::{CommitSource, LearningEvent};
 
 /// Schema version for persisted learning snapshots.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 adds two-word-context (trigram) patterns. Version 1 snapshots
+/// remain loadable: they restore with an empty trigram table, so upgrading
+/// never wipes a user's existing learning.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+const SNAPSHOT_SCHEMA_MIN_SUPPORTED: u32 = 1;
 
 /// Aggregate statistics for one word in one language.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +36,14 @@ pub struct PairStat {
 /// Aggregate statistics for one adjacent word pair.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BigramStat {
+    pub count: u64,
+    pub last_used_ms: u64,
+}
+
+/// Aggregate statistics for one two-word-context pattern
+/// (`first second` -> `third`), the user's recurring phrases.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrigramStat {
     pub count: u64,
     pub last_used_ms: u64,
 }
@@ -82,11 +95,24 @@ struct BigramKey {
     second: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct TrigramKey {
+    language: Language,
+    first: String,
+    second: String,
+    third: String,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     words: HashMap<WordKey, WordStat>,
     pairs: HashMap<PairKey, PairStat>,
     bigrams: HashMap<BigramKey, BigramStat>,
+    trigrams: HashMap<TrigramKey, TrigramStat>,
+    /// Last two committed words per language, in memory only. Events carry
+    /// just the immediate predecessor, so the trigram chain is reconstructed
+    /// from consecutive observations on the learning thread.
+    recent: HashMap<Language, (Option<String>, Option<String>)>,
 }
 
 /// An opaque, serializable snapshot of the learning store.
@@ -99,6 +125,10 @@ pub struct LearningSnapshot {
     words: Vec<(WordKey, WordStat)>,
     pairs: Vec<(PairKey, PairStat)>,
     bigrams: Vec<(BigramKey, BigramStat)>,
+    /// Absent in schema v1 snapshots; `#[serde(default)]` restores them as an
+    /// empty table instead of rejecting the user's existing learning.
+    #[serde(default)]
+    trigrams: Vec<(TrigramKey, TrigramStat)>,
 }
 
 impl LearningSnapshot {
@@ -121,7 +151,10 @@ impl LearningSnapshot {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty() && self.pairs.is_empty() && self.bigrams.is_empty()
+        self.words.is_empty()
+            && self.pairs.is_empty()
+            && self.bigrams.is_empty()
+            && self.trigrams.is_empty()
     }
 
     /// Look up aggregate stats for one normalized word.
@@ -154,6 +187,10 @@ impl LearningSnapshot {
             .iter()
             .find(|(existing, _)| *existing == key)
             .map(|(_, stat)| stat.clone())
+    }
+
+    pub fn trigram_count(&self) -> usize {
+        self.trigrams.len()
     }
 
     /// Look up one adjacent word-pair count (`previous` -> `current`).
@@ -223,7 +260,9 @@ impl Smriti {
         config: SmritiConfig,
     ) -> Result<Self, LearnError> {
         config.validate()?;
-        if snapshot.schema_version != SNAPSHOT_SCHEMA_VERSION {
+        if !(SNAPSHOT_SCHEMA_MIN_SUPPORTED..=SNAPSHOT_SCHEMA_VERSION)
+            .contains(&snapshot.schema_version)
+        {
             return Err(LearnError::UnsupportedSchema {
                 found: snapshot.schema_version,
                 expected: SNAPSHOT_SCHEMA_VERSION,
@@ -235,6 +274,8 @@ impl Smriti {
                 words: snapshot.words.into_iter().collect(),
                 pairs: snapshot.pairs.into_iter().collect(),
                 bigrams: snapshot.bigrams.into_iter().collect(),
+                trigrams: snapshot.trigrams.into_iter().collect(),
+                recent: HashMap::new(),
             }),
         })
     }
@@ -403,6 +444,11 @@ impl Smriti {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
+            trigrams: inner
+                .trigrams
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
         }
     }
 
@@ -415,6 +461,8 @@ impl Smriti {
         inner.words.clear();
         inner.pairs.clear();
         inner.bigrams.clear();
+        inner.trigrams.clear();
+        inner.recent.clear();
     }
 
     /// Enforce configured cardinality caps. Call from a maintenance task, not
@@ -432,6 +480,9 @@ impl Smriti {
             (stat.count, stat.last_used_ms)
         });
         prune(&mut inner.bigrams, self.config.max_bigrams, |stat| {
+            (stat.count, stat.last_used_ms)
+        });
+        prune(&mut inner.trigrams, self.config.max_trigrams, |stat| {
             (stat.count, stat.last_used_ms)
         });
     }
@@ -524,15 +575,25 @@ impl Smriti {
             .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut rows: Vec<(String, u64)> = inner
+        let mut rows: Vec<(String, u64, u64)> = inner
             .bigrams
             .iter()
             .filter(|(key, _)| key.language == language && key.first == previous_key.text)
-            .map(|(key, stat)| (key.second.clone(), stat.count))
+            .map(|(key, stat)| (key.second.clone(), stat.count, stat.last_used_ms))
             .collect();
-        rows.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        // Frequency first, then freshness: a pattern used today beats one
+        // used as often months ago.
+        rows.sort_by(|left, right| {
+            right
+                .1
+                .cmp(&left.1)
+                .then_with(|| right.2.cmp(&left.2))
+                .then_with(|| left.0.cmp(&right.0))
+        });
         rows.truncate(limit);
-        rows
+        rows.into_iter()
+            .map(|(word, count, _)| (word, count))
+            .collect()
     }
 
     pub fn bigram_count(&self) -> usize {
@@ -541,6 +602,93 @@ impl Smriti {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .bigrams
             .len()
+    }
+
+    pub fn trigram_count(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .trigrams
+            .len()
+    }
+
+    /// Combined personal-pattern strength for `word` after `previous`
+    /// (and optionally after `previous_previous`): the bigram count plus
+    /// twice the trigram count, because a two-word context is the stronger
+    /// evidence. Zero when the user has never produced the pattern.
+    pub fn pattern_count(
+        &self,
+        language: Language,
+        previous: &str,
+        previous_previous: Option<&str>,
+        word: &str,
+    ) -> u64 {
+        let (Some(previous_key), Some(word_key)) = (
+            WordKey::new(language, previous),
+            WordKey::new(language, word),
+        ) else {
+            return 0;
+        };
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let bigram = inner
+            .bigrams
+            .get(&BigramKey {
+                language,
+                first: previous_key.text.clone(),
+                second: word_key.text.clone(),
+            })
+            .map_or(0, |stat| stat.count);
+        let trigram = previous_previous
+            .and_then(|before| WordKey::new(language, before))
+            .map_or(0, |before_key| {
+                inner
+                    .trigrams
+                    .get(&TrigramKey {
+                        language,
+                        first: before_key.text,
+                        second: previous_key.text.clone(),
+                        third: word_key.text.clone(),
+                    })
+                    .map_or(0, |stat| stat.count)
+            });
+        bigram.saturating_add(trigram.saturating_mul(2))
+    }
+
+    /// Most frequent words that followed the two-word context
+    /// (`previous_previous`, `previous`) for this user.
+    pub fn next_words_after(
+        &self,
+        language: Language,
+        previous_previous: &str,
+        previous: &str,
+        limit: usize,
+    ) -> Vec<(String, u64)> {
+        let (Some(before_key), Some(previous_key)) = (
+            WordKey::new(language, previous_previous),
+            WordKey::new(language, previous),
+        ) else {
+            return Vec::new();
+        };
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut rows: Vec<(String, u64)> = inner
+            .trigrams
+            .iter()
+            .filter(|(key, _)| {
+                key.language == language
+                    && key.first == before_key.text
+                    && key.second == previous_key.text
+            })
+            .map(|(key, stat)| (key.third.clone(), stat.count))
+            .collect();
+        rows.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        rows.truncate(limit);
+        rows
     }
 
     fn score_with(&self, candidate: &Candidate, request: &SuggestionRequest, inner: &Inner) -> f32 {
@@ -557,7 +705,9 @@ impl Smriti {
         let recency = (candidate.features.recency_score + learned_recency).clamp(0.0, 1.0);
         let acceptance = stat.map_or(candidate.features.acceptance_rate, acceptance_rate);
         let correction = stat.map_or(candidate.features.correction_penalty, correction_rate);
-        let context = candidate.features.context_score + bigram_score(inner, candidate, request);
+        let context = candidate.features.context_score
+            + bigram_score(inner, candidate, request)
+            + 0.6 * trigram_score(inner, candidate, request);
         let pair_count = request
             .roman_input
             .as_deref()
@@ -634,17 +784,39 @@ fn record_word(
         stat.accepted = stat.accepted.saturating_add(1);
     }
 
-    let Some(previous) = previous_word.and_then(|value| WordKey::new(language, value)) else {
-        return;
-    };
-    let key = BigramKey {
-        language,
-        first: previous.text,
-        second: word_text,
-    };
-    let bigram = inner.bigrams.entry(key).or_default();
-    bigram.count = bigram.count.saturating_add(1);
-    bigram.last_used_ms = bigram.last_used_ms.max(timestamp_ms);
+    let previous = previous_word.and_then(|value| WordKey::new(language, value));
+    // Trigram chain: (word before `previous`, `previous`, this word). The
+    // in-memory recent pair holds the last two committed words; a missing
+    // predecessor (or a gap in the chain) simply records no trigram.
+    let recent = inner.recent.entry(language).or_default();
+    match previous {
+        Some(previous_key) => {
+            let key = BigramKey {
+                language,
+                first: previous_key.text.clone(),
+                second: word_text.clone(),
+            };
+            let bigram = inner.bigrams.entry(key).or_default();
+            bigram.count = bigram.count.saturating_add(1);
+            bigram.last_used_ms = bigram.last_used_ms.max(timestamp_ms);
+
+            if let Some(before) = recent.0.clone() {
+                let trigram_key = TrigramKey {
+                    language,
+                    first: before,
+                    second: previous_key.text,
+                    third: word_text.clone(),
+                };
+                let trigram = inner.trigrams.entry(trigram_key).or_default();
+                trigram.count = trigram.count.saturating_add(1);
+                trigram.last_used_ms = trigram.last_used_ms.max(timestamp_ms);
+            }
+            *recent = (recent.1.clone(), Some(word_text));
+        }
+        None => {
+            *recent = (None, Some(word_text));
+        }
+    }
 }
 
 fn bigram_score(inner: &Inner, candidate: &Candidate, request: &SuggestionRequest) -> f32 {
@@ -664,6 +836,32 @@ fn bigram_score(inner: &Inner, candidate: &Candidate, request: &SuggestionReques
     };
     inner
         .bigrams
+        .get(&key)
+        .map_or(0.0, |stat| stat.count as f32 / (stat.count as f32 + 5.0))
+}
+
+fn trigram_score(inner: &Inner, candidate: &Candidate, request: &SuggestionRequest) -> f32 {
+    let Some(window) = request.context.windows(2).last() else {
+        return 0.0;
+    };
+    let [before, previous] = window else {
+        return 0.0;
+    };
+    let (Some(before_key), Some(previous_key), Some(word_key)) = (
+        WordKey::new(candidate.language, before),
+        WordKey::new(candidate.language, previous),
+        WordKey::new(candidate.language, &candidate.text),
+    ) else {
+        return 0.0;
+    };
+    let key = TrigramKey {
+        language: candidate.language,
+        first: before_key.text,
+        second: previous_key.text,
+        third: word_key.text,
+    };
+    inner
+        .trigrams
         .get(&key)
         .map_or(0.0, |stat| stat.count as f32 / (stat.count as f32 + 5.0))
 }
@@ -1004,6 +1202,70 @@ mod tests {
     fn score_pool_empty_pool_is_empty() {
         let smriti = Smriti::new();
         assert!(smriti.score_pool(&request(2_000), &[]).is_empty());
+    }
+
+    #[test]
+    fn trigrams_learn_two_word_patterns() {
+        let smriti = Smriti::new();
+        let phrase = ["আমি", "ভালো", "আছি"];
+        for _ in 0..6 {
+            let mut previous: Option<String> = None;
+            for word in phrase {
+                smriti.observe(LearningEvent::WordCommitted {
+                    word: word.to_owned(),
+                    language: Language::Bangla,
+                    previous_word: previous.take(),
+                    timestamp_ms: 1_000,
+                    source: CommitSource::Typed,
+                });
+                previous = Some(word.to_owned());
+            }
+        }
+        assert_eq!(smriti.trigram_count(), 1);
+        assert_eq!(
+            smriti.pattern_count(Language::Bangla, "ভালো", Some("আমি"), "আছি"),
+            18 // bigram 6 + 2 * trigram 6
+        );
+        assert_eq!(
+            smriti
+                .next_words_after(Language::Bangla, "আমি", "ভালো", 3)
+                .first()
+                .map(|(word, _)| word.as_str()),
+            Some("আছি")
+        );
+
+        // The two-word context outranks the one-word context alone.
+        let ranked = smriti.rank(
+            &SuggestionRequest::new("আ", Language::Bangla, 5)
+                .with_context(["আমি", "ভালো"])
+                .at(2_000),
+            vec![bangla_candidate("আছি", 0.0), bangla_candidate("আমি", 0.0)],
+        );
+        assert_eq!(ranked[0].text, "আছি");
+    }
+
+    #[test]
+    fn schema_v1_snapshots_restore_without_losing_learning() {
+        let smriti = Smriti::new();
+        for _ in 0..3 {
+            commit(&smriti, "ভালো", 1_000);
+        }
+        let mut value = serde_json::to_value(smriti.snapshot()).expect("serialize");
+        value["schema_version"] = serde_json::json!(1);
+        value.as_object_mut().expect("object").remove("trigrams");
+
+        let legacy: crate::LearningSnapshot =
+            serde_json::from_value(value).expect("v1 snapshot deserializes");
+        let restored = Smriti::from_snapshot(legacy, SmritiConfig::default()).expect("v1 accepted");
+        assert_eq!(restored.word_count(), 1);
+        assert_eq!(restored.trigram_count(), 0);
+        let ranked = restored.rank(
+            &request(2_000),
+            vec![bangla_candidate("ভাল", 0.0), bangla_candidate("ভালো", 0.0)],
+        );
+        assert_eq!(ranked[0].text, "ভালো");
+        // Saving again upgrades the snapshot in place to the current schema.
+        assert_eq!(restored.snapshot().schema_version(), 2);
     }
 
     #[test]

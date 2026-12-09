@@ -68,6 +68,7 @@ def main() -> None:
     parser.add_argument("--heads", type=int, default=8)
     parser.add_argument("--quantize-output", choices=["none", "int8"], default="none")
     parser.add_argument("--quantize-encoder", choices=["none", "int8"], default="none")
+    parser.add_argument("--quantize-embed", choices=["none", "int8"], default="none")
     args = parser.parse_args()
 
     ckpt = torch.load(Path(args.input).expanduser(), map_location="cpu", weights_only=False)
@@ -121,7 +122,15 @@ def main() -> None:
             (f"{name}.scale", scale, "f32", [shape[0]]),
         ]
 
-    tensors: list[tuple[str, bytes, str, list[int]]] = [f32("emb.weight"), f32("proj.bias")]
+    tensors: list[tuple[str, bytes, str, list[int]]] = []
+    if args.quantize_embed == "int8":
+        # Per-row int8 (scale per vocabulary row): the embedding table is the
+        # largest single tensor (200k x embed), so this is the biggest
+        # download-size lever available without retraining.
+        tensors += quantized_pair("emb.weight", "emb.weight")
+    else:
+        tensors.append(f32("emb.weight"))
+    tensors.append(f32("proj.bias"))
     if args.quantize_encoder == "int8":
         tensors += quantized_pair("proj.weight", "proj.weight")
     else:

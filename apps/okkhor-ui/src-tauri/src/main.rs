@@ -846,6 +846,388 @@ fn force_quit_engine() {
     let _ = command.status();
 }
 
+/// --- Self-update ---------------------------------------------------------
+///
+/// Checks GitHub Releases for a newer build and, on the installer's track,
+/// downloads + verifies + runs it. User data (settings, learned words,
+/// models) lives under `%LOCALAPPDATA%\Okkhor` (`data\learning.bin`,
+/// `data\words.bin`, `settings.json`), which neither the installer nor this
+/// code ever deletes: an update must never reset months of learning.
+/// Network use happens only from these two explicit user actions, never on
+/// the typing path and never automatically at startup.
+const UPDATE_REPO_API: &str = "https://api.github.com/repos/Atik203/okkhor/releases/latest";
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpdateAsset {
+    pub name: String,
+    pub size: u64,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub name: String,
+    pub published_at: String,
+    pub html_url: String,
+    pub body: String,
+    pub installer: Option<UpdateAsset>,
+    pub portable: Option<UpdateAsset>,
+    /// `"installer"` when running from the per-user install directory,
+    /// otherwise `"portable"`.
+    pub install_kind: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateProgress {
+    downloaded: u64,
+    total: u64,
+}
+
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let numeric = text
+        .trim()
+        .trim_start_matches('v')
+        .split('-')
+        .next()
+        .unwrap_or("");
+    let mut parts = numeric.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    let patch: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+fn install_kind() -> &'static str {
+    if let Ok(exe) = std::env::current_exe() {
+        let path = exe.to_string_lossy().to_lowercase();
+        if path.contains("\\programs\\okkhor\\") {
+            return "installer";
+        }
+    }
+    "portable"
+}
+
+fn curl_command() -> std::process::Command {
+    let mut command = std::process::Command::new("curl.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
+fn update_error() -> UiError {
+    UiError::new(
+        "update_unavailable",
+        "Could not reach the update server. Check your connection and try again.",
+    )
+}
+
+fn fetch_latest_release() -> Result<serde_json::Value, UiError> {
+    let user_agent = format!("Okkhor/{}", env!("CARGO_PKG_VERSION"));
+    let output = curl_command()
+        .args([
+            "-fsSL",
+            "--max-time",
+            "30",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            &format!("User-Agent: {user_agent}"),
+            UPDATE_REPO_API,
+        ])
+        .output()
+        .map_err(|_| update_error())?;
+    if !output.status.success() {
+        return Err(update_error());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| update_error())
+}
+
+fn asset_from(value: &serde_json::Value) -> Option<UpdateAsset> {
+    Some(UpdateAsset {
+        name: value.get("name")?.as_str()?.to_owned(),
+        size: value.get("size")?.as_u64()?,
+        url: value.get("browser_download_url")?.as_str()?.to_owned(),
+    })
+}
+
+fn parse_release(value: &serde_json::Value) -> Result<UpdateInfo, UiError> {
+    let tag = value
+        .get("tag_name")
+        .and_then(|item| item.as_str())
+        .ok_or_else(update_error)?;
+    let latest_version = tag.trim_start_matches('v').to_owned();
+    let current = env!("CARGO_PKG_VERSION").to_owned();
+    let update_available = match (parse_version(&current), parse_version(&latest_version)) {
+        (Some(here), Some(there)) => there > here,
+        _ => latest_version != current,
+    };
+    let assets = value
+        .get("assets")
+        .and_then(|item| item.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let pick = |suffix: &str| {
+        assets
+            .iter()
+            .find(|asset| {
+                asset
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .is_some_and(|name| name.ends_with(suffix))
+            })
+            .and_then(asset_from)
+    };
+    Ok(UpdateInfo {
+        current_version: current,
+        latest_version,
+        update_available,
+        name: value
+            .get("name")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_owned(),
+        published_at: value
+            .get("published_at")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_owned(),
+        html_url: value
+            .get("html_url")
+            .and_then(|item| item.as_str())
+            .unwrap_or("https://github.com/Atik203/okkhor/releases")
+            .to_owned(),
+        body: value
+            .get("body")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+            .to_owned(),
+        installer: pick("-win64-setup.exe"),
+        portable: pick("-win64-portable.zip"),
+        install_kind: install_kind().to_owned(),
+    })
+}
+
+/// Download one release asset with `curl.exe`, reporting progress through the
+/// `okkhor:update-progress` event. Runs on a blocking thread.
+fn download_asset(
+    app: &AppHandle,
+    url: &str,
+    destination: &std::path::Path,
+    total: u64,
+) -> Result<(), UiError> {
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| update_error())?;
+    }
+    let mut child = curl_command()
+        .args(["-fsSL", "--connect-timeout", "20", "-o"])
+        .arg(destination)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| update_error())?;
+    loop {
+        match child.try_wait().map_err(|_| update_error())? {
+            Some(status) => {
+                if status.success() {
+                    let _ = app.emit(
+                        "okkhor:update-progress",
+                        UpdateProgress {
+                            downloaded: total,
+                            total,
+                        },
+                    );
+                    return Ok(());
+                }
+                return Err(update_error());
+            }
+            None => {
+                let downloaded = std::fs::metadata(destination).map_or(0, |m| m.len());
+                let _ = app.emit(
+                    "okkhor:update-progress",
+                    UpdateProgress { downloaded, total },
+                );
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+        }
+    }
+}
+
+fn sha256_of_file(path: &std::path::Path) -> Result<String, UiError> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).map_err(|_| update_error())?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        use std::io::Read as _;
+        let read = file.read(&mut buffer).map_err(|_| update_error())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn fetch_checksums(sums_url: &str) -> Result<String, UiError> {
+    let output = curl_command()
+        .args(["-fsSL", "--max-time", "30", sums_url])
+        .output()
+        .map_err(|_| update_error())?;
+    if !output.status.success() {
+        return Err(update_error());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Check GitHub Releases for a newer Okkhor build.
+#[tauri::command]
+async fn check_update() -> Result<UpdateInfo, UiError> {
+    let value = tauri::async_runtime::spawn_blocking(fetch_latest_release)
+        .await
+        .map_err(|_| update_error())??;
+    parse_release(&value)
+}
+
+/// Download the matching asset, verify its SHA-256 against the release
+/// checksums, then (installer track) shut the daemon down cleanly and run
+/// the setup. Settings, learned words and models are never touched.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<String, UiError> {
+    #[cfg(windows)]
+    {
+        let app2 = app.clone();
+        tauri::async_runtime::spawn_blocking(move || install_update_blocking(&app2))
+            .await
+            .map_err(|_| update_error())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err(UiError::internal())
+    }
+}
+
+#[cfg(windows)]
+fn install_update_blocking(app: &AppHandle) -> Result<String, UiError> {
+    let release = fetch_latest_release()?;
+    let info = parse_release(&release)?;
+    if !info.update_available {
+        return Ok("Already up to date.".to_owned());
+    }
+    let kind = info.install_kind.clone();
+    let asset = if kind == "installer" {
+        info.installer.clone()
+    } else {
+        info.portable.clone()
+    }
+    .ok_or_else(update_error)?;
+    let sums_asset = release
+        .get("assets")
+        .and_then(|item| item.as_array())
+        .and_then(|assets| {
+            assets
+                .iter()
+                .find(|item| {
+                    item.get("name")
+                        .and_then(|name| name.as_str())
+                        .is_some_and(|name| name.starts_with("SHA256SUMS"))
+                })
+                .and_then(asset_from)
+        })
+        .ok_or_else(update_error)?;
+
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Okkhor")
+        .join("updates");
+    let destination = base.join(&asset.name);
+    download_asset(app, &asset.url, &destination, asset.size)?;
+
+    let sums = fetch_checksums(&sums_asset.url)?;
+    let expected = sums
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let hash = fields.next()?;
+            let name = fields.next()?.trim_start_matches('*');
+            name.eq_ignore_ascii_case(&asset.name)
+                .then(|| hash.to_owned())
+        })
+        .ok_or_else(update_error)?;
+    if !sha256_of_file(&destination)?.eq_ignore_ascii_case(&expected) {
+        let _ = std::fs::remove_file(&destination);
+        return Err(UiError::new(
+            "update_verify_failed",
+            "Downloaded file failed its checksum. It was deleted; try again.",
+        ));
+    }
+
+    if kind == "portable" {
+        // A portable folder cannot replace itself mid-run: hand the user the
+        // verified zip and let them extract it over the old folder.
+        let _ = std::process::Command::new("explorer.exe")
+            .arg("/select,")
+            .arg(&destination)
+            .spawn();
+        return Ok(
+            "Downloaded and verified. Close Okkhor, extract the zip over your \
+             Okkhor folder, then start it again. Your words and learning stay \
+             on this PC either way."
+                .to_owned(),
+        );
+    }
+
+    // Installer track: stop the resident engine cleanly (it flushes learning
+    // on shutdown), then run setup and leave. The installer overwrites the
+    // program files and the models; it never deletes the data home.
+    let shutdown = async {
+        if let Ok(mut client) = connect().await {
+            let _ = client.shutdown().await;
+        }
+    };
+    tauri::async_runtime::block_on(shutdown);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    {
+        use std::os::windows::process::CommandExt as _;
+        std::process::Command::new(&destination)
+            .args([
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/CLOSEAPPLICATIONS",
+            ])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .map_err(|_| update_error())?;
+    }
+    app.exit(0);
+    Ok("Updating… Okkhor will close and the installer will open.".to_owned())
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::parse_version;
+
+    #[test]
+    fn versions_parse_and_compare() {
+        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_version("1.0.0"), Some((1, 0, 0)));
+        assert_eq!(parse_version("v0.10.0"), Some((0, 10, 0)));
+        assert!(parse_version("v1.2.3-alpha") == Some((1, 2, 3)));
+        assert!(parse_version("1.0.0") > parse_version("0.10.0"));
+        assert!(parse_version("junk").is_none());
+    }
+}
+
 /// Render roman text as Bangla candidates for the add-word panel.
 #[tauri::command]
 async fn ipc_words_preview(roman: String) -> Result<Vec<String>, UiError> {
@@ -875,9 +1257,10 @@ async fn quickadd_open(app: AppHandle) -> Result<(), UiError> {
         let position = bar
             .outer_position()
             .unwrap_or(tauri::PhysicalPosition::new(0, 0));
-        let size = bar
-            .outer_size()
-            .unwrap_or(tauri::PhysicalSize::new((340.0 * scale) as u32, (52.0 * scale) as u32));
+        let size = bar.outer_size().unwrap_or(tauri::PhysicalSize::new(
+            (340.0 * scale) as u32,
+            (52.0 * scale) as u32,
+        ));
         (
             position.x,
             position.y + size.height as i32 + (6.0 * scale).round() as i32,
@@ -1206,7 +1589,9 @@ fn main() {
             quickadd_open,
             quickadd_close,
             ipc_words_preview,
-            quickbar_quit
+            quickbar_quit,
+            check_update,
+            install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running Okkhor settings UI");

@@ -1,5 +1,5 @@
 import { describe, expect, test, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "sonner";
 import App from "../app";
@@ -130,6 +130,39 @@ describe("responsive app shell (docs/ui.md layout rules)", () => {
     expect(root.className).toMatch(/md:grid-cols-2/);
     expect(root.className).toMatch(/min-w-0/);
     expect(root.className).toMatch(/\[\&\>\*\]:min-w-0/);
+  });
+
+  test("update card checks releases and offers install without touching learning", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "check_update") {
+        return Promise.resolve({
+          current_version: "0.10.0",
+          latest_version: "1.0.0",
+          update_available: true,
+          name: "Okkhor 1.0.0",
+          published_at: "2026-12-10T00:00:00Z",
+          html_url: "https://example.invalid/release",
+          body: "",
+          installer: { name: "Okkhor-1.0.0-win64-setup.exe", size: 300_000_000, url: "https://example.invalid/setup.exe" },
+          portable: null,
+          install_kind: "installer",
+        });
+      }
+      return online(command);
+    });
+    renderWithClient(<StatusPage readOnly={false} />);
+    await waitFor(() => {
+      expect(screen.getByText("Words and startup")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /check for updates/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Version 1\.0\.0 is available/)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/keeps your learned words, settings and models/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /download and install/i }),
+    ).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("check_update");
   });
 
   test("settings form groups into two columns at lg+", async () => {

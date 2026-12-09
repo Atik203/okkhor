@@ -27,6 +27,9 @@
 | [0023](0023-suggestion-index-v2.md) | Suggestion index v2 and the full WTR1 import | Accepted |
 | [0024](0024-next-word-prior.md) | Embedded global next-word prior (`OKNW`) | Accepted |
 | [0025](0025-simd-boundary.md) | SIMD boundary for the next-word runtime | Accepted |
+| [0026](0026-mid-word-composition-caret.md) | Mid-word composition caret | Accepted |
+| [0027](0027-case-sensitive-avro-composition.md) | Case-sensitive Avro composition | Accepted |
+| [0028](0028-trigram-patterns-and-int8-embeddings.md) | Trigram patterns, int8 embeddings, learning-preserving updates | Accepted |
 
 An ADR is required for a new crate, process, protocol, storage engine, provider,
 or a change to a hard performance/privacy rule.

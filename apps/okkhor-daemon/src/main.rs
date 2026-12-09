@@ -1,4 +1,9 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Okkhor daemon.
+//!
+//! Release builds are windowless: autostart (and every other launch path)
+//! must never open a console the user has to close by hand. CLI commands
+//! still work from a terminal through the inherited standard handles.
 //!
 //! The binary hosts the resident input daemon, the learning-engine self-check,
 //! and manual smoke tests for the Win32 boundary. The daemon keeps tray and
@@ -776,6 +781,13 @@ fn injectable_text(text: &str) -> bool {
 /// stale card, but by only *requesting* a new caret sample when a token starts
 /// or the foreground changes — continuous typing keeps the last sample fresh.
 #[cfg(windows)]
+/// Whether a physical click point falls outside the popup card. A hidden
+/// popup has no rect, so every click is outside.
+fn click_outside_popup(rect: Option<(i32, i32, i32, i32)>, x: i32, y: i32) -> bool {
+    rect.is_none_or(|(left, top, right, bottom)| x < left || x >= right || y < top || y >= bottom)
+}
+
+#[cfg(windows)]
 fn english_popup_action(
     latest_password: Option<bool>,
     fresh: bool,
@@ -830,7 +842,7 @@ impl GhostState {
 fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, OnceLock, mpsc};
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
     use crate::english::{EnglishCommit, EnglishSession};
@@ -896,6 +908,9 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         injection: &'a std::sync::Mutex<()>,
         caret: Option<&'a CaretTracker>,
         caret_generation: &'a mut u64,
+        /// Recent committed words, so a ghost accept can join the same
+        /// history a normal commit feeds.
+        recent: &'a mut crate::nextword_model::Recent,
     }
 
     fn hide_popup(popup: &mut Option<SuggestionPopup>, state: Option<&ProdState>) {
@@ -1393,6 +1408,27 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             ctx.logger
                 .error(logging::Scope::Daemon, "ghost_inject", inject_code(&error));
         }
+        // A ghost accept is a real commit: teach the pattern exactly like a
+        // picked row (rank records a skipped auto-first), and join the same
+        // recent-word history the next ghost is predicted from.
+        if ctx.learning_enabled {
+            let event = LearningEvent::SuggestionAccepted {
+                word: word.clone(),
+                language: Language::Bangla,
+                previous_word: ctx.session.previous_word().map(str::to_owned),
+                timestamp_ms: now_ms(),
+                rank: ghost.selected,
+                auto_top: if ghost.selected > 0 {
+                    ghost.words.first().cloned()
+                } else {
+                    None
+                },
+            };
+            if ctx.learn_tx.try_send(event).is_err() {
+                ctx.learn_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        ctx.recent.push(&word);
         ghost.hide();
         hide_popup(ctx.popup, ctx.state);
     }
@@ -1605,6 +1641,13 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         // records the chord at key time, so a fast Ctrl+Shift+S cannot be
         // mistaken for a plain letter after the modifiers are released.
         if chord && !is_modifier_key(vk) {
+            // A shortcut also retires a visible ghost: Ctrl+Tab/Ctrl+Up and
+            // friends belong to the application, and a hint floating over the
+            // document while the user is saving would only block the view.
+            if ghost.visible {
+                ghost.hide();
+                hide_popup(ctx.popup, ctx.state);
+            }
             if ctx.session.is_composing() {
                 cancel_composition(ctx);
             }
@@ -2183,30 +2226,25 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // Optional global next-word models. Loading reads a few hundred megabytes,
-    // so it happens on a worker thread; the loop only ever reads the ready
-    // `OnceLock`. A missing or corrupt file keeps the prior + Smriti path.
-    let models: Arc<OnceLock<nextword_model::Models>> = Arc::new(OnceLock::new());
+    // Optional global next-word models. Each language loads lazily on its own
+    // thread the first time that language is typed in (see `Models::ensure`):
+    // mapping a few hundred megabytes at startup for a language the user may
+    // never open is wasted disk, memory and time. Until a model is ready the
+    // bigram prior + Smriti path answers exactly as before.
+    let models = Arc::new(nextword_model::Models::new(crate::paths::models_dir().ok()));
     {
-        let models = Arc::clone(&models);
-        let directory = crate::paths::models_dir().ok();
         let spawned = std::thread::Builder::new()
             .name("okkhor-model".to_owned())
-            .spawn(move || {
-                let (loaded, failures) = match &directory {
-                    Some(path) => nextword_model::Models::load(path),
-                    None => (nextword_model::Models::default(), Vec::new()),
-                };
-                for (code, _error) in failures {
-                    eprintln!("next-word model: {code}");
+            .spawn({
+                let models = Arc::clone(&models);
+                move || {
+                    // Warm the language the daemon starts in; the other one
+                    // loads on first use.
+                    models.ensure(match options.mode {
+                        crate::InputMode::Bangla => Language::Bangla,
+                        crate::InputMode::English => Language::English,
+                    });
                 }
-                if loaded.bangla.is_some() {
-                    eprintln!("next-word model: bn ready");
-                }
-                if loaded.english.is_some() {
-                    eprintln!("next-word model: en ready");
-                }
-                let _ = models.set(loaded);
             });
         if spawned.is_err() {
             logger.error(logging::Scope::Daemon, "model_spawn", None);
@@ -2641,7 +2679,9 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             hook.set_composition_state(false, false, false);
             // Drain injected and real events alike while paused.
             while hook.try_next().is_some() {}
-            std::thread::sleep(Duration::from_millis(5));
+            // Paused: nothing is time-sensitive (hotkeys live on their own
+            // threads), so poll lazily instead of waking 200 times a second.
+            std::thread::sleep(Duration::from_millis(25));
             continue;
         }
 
@@ -2658,6 +2698,8 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             let enabled = ipc_state
                 .as_deref()
                 .is_none_or(|state| state.english_suggestions());
+            // Lazy-load the English student on first use (other thread).
+            models.ensure(Language::English);
             let limit = ipc_state
                 .as_deref()
                 .map_or(8usize, |state| state.popup_max_items());
@@ -2692,9 +2734,7 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                         );
                         recent.push(&text);
                         ghost.words = nextword_model::candidates(
-                            models
-                                .get()
-                                .and_then(|loaded| loaded.get(Language::English)),
+                            models.get(Language::English),
                             &smriti,
                             Language::English,
                             &recent,
@@ -2706,8 +2746,36 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                 }
             }
 
+            // A physical click outside the card retires it (and any ghost)
+            // immediately; clicks on the card itself are handled above.
+            while let Some((point_x, point_y)) = hook.try_next_click_point() {
+                let inside = !click_outside_popup(
+                    popup.as_ref().and_then(SuggestionPopup::rect),
+                    point_x,
+                    point_y,
+                );
+                if !inside && (english.is_visible() || ghost.visible) {
+                    english.reset();
+                    ghost.hide();
+                    hide_popup(&mut popup, ipc_state.as_deref());
+                }
+            }
+
             while let Some(event) = hook.try_next() {
                 if event.phase != KeyPhase::Down {
+                    continue;
+                }
+                // Shortcuts never type into the completion token: Ctrl+S must
+                // reach the application as Save, not as the letter `s` that
+                // opens (or grows) the suggestion card over the document.
+                // The typed token itself is kept, so the next plain letter
+                // can re-open the list.
+                if event.chord {
+                    if ghost.visible {
+                        ghost.hide();
+                        hide_popup(&mut popup, ipc_state.as_deref());
+                    }
+                    english.dismiss();
                     continue;
                 }
                 if !enabled {
@@ -2718,6 +2786,17 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                         VK_TAB => {
                             if let Some(word) = ghost.words.get(ghost.selected).cloned() {
                                 let _ = okkhor_win::inject_commit(0, &format!("{word} "), false);
+                                // Teach like any other accepted completion and
+                                // continue the recent-word history.
+                                emit_english_commit(
+                                    &learn_tx,
+                                    &learn_dropped,
+                                    learning_enabled,
+                                    &word,
+                                    english_previous.clone(),
+                                );
+                                recent.push(&word);
+                                english_previous = Some(word);
                             }
                             ghost.hide();
                             hide_popup(&mut popup, ipc_state.as_deref());
@@ -2776,9 +2855,7 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                             );
                             recent.push(&text);
                             ghost.words = nextword_model::candidates(
-                                models
-                                    .get()
-                                    .and_then(|loaded| loaded.get(Language::English)),
+                                models.get(Language::English),
                                 &smriti,
                                 Language::English,
                                 &recent,
@@ -2895,7 +2972,10 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             if !english.is_visible() && toast_until_ms == 0 {
                 hide_popup(&mut popup, ipc_state.as_deref());
             }
-            std::thread::sleep(Duration::from_millis(5));
+            // Tight poll only while a card is on screen; idle halves the
+            // wakeups (and the foreground-window probes that ride along).
+            let idle_poll = !english.is_visible() && !ghost.visible;
+            std::thread::sleep(Duration::from_millis(if idle_poll { 10 } else { 5 }));
             continue;
         }
 
@@ -2936,12 +3016,14 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         // window that received the commit, and only for a short while. A click
         // in the tray or the browser address bar changes focus or leaves the
         // caret where the ghost would be wrong, so it must disappear.
-        let ghost_target = same_target(
-            compose_pid,
-            compose_window,
-            foreground_window_pid(),
-            foreground_window_id(),
-        );
+        // Stricter than `same_target`: the ghost is idle decoration after a
+        // commit, so any foreground HWND change — another field in the same
+        // browser, a new window — retires it. The pid-level match above is
+        // for mid-composition swaps (address-bar autocomplete), where the
+        // buffer must survive; a ghost has no such excuse to stay.
+        let ghost_target = compose_window != 0
+            && compose_pid == foreground_window_pid()
+            && compose_window == foreground_window_id();
         let ghost_expired = ghost.visible && ghost_until_ms != 0 && now_ms() >= ghost_until_ms;
         if session.is_composing()
             || fixed_enabled
@@ -2964,8 +3046,11 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                     recent.push(word);
                 }
                 ghost_prev = previous.clone();
+                // Lazy-load the Bangla student on first use (other thread);
+                // until it is ready the prior answers as before.
+                models.ensure(Language::Bangla);
                 ghost.words = nextword_model::candidates(
-                    models.get().and_then(|loaded| loaded.get(Language::Bangla)),
+                    models.get(Language::Bangla),
                     &smriti,
                     Language::Bangla,
                     &recent,
@@ -3015,6 +3100,56 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             bangla_unicode,
         );
 
+        // A physical click outside the popup retires the composition (the
+        // already-typed text stays) and any ghost hint, immediately. Without
+        // this the card floats over whatever the user clicked next, because
+        // focus is otherwise only re-checked on the next keystroke. Clicks
+        // on the card itself are handled by the popup queue below.
+        let mut outside_click = false;
+        while let Some((point_x, point_y)) = hook.try_next_click_point() {
+            let inside = !click_outside_popup(
+                popup.as_ref().and_then(SuggestionPopup::rect),
+                point_x,
+                point_y,
+            );
+            if !inside {
+                outside_click = true;
+            }
+        }
+        if outside_click && (session.is_composing() || ghost.visible) {
+            if session.is_composing() {
+                let mut ctx = CompositionCtx {
+                    session: &mut session,
+                    popup: &mut popup,
+                    logger,
+                    learn_tx: &learn_tx,
+                    learn_dropped: &learn_dropped,
+                    compose_window: &mut compose_window,
+                    compose_pid: &mut compose_pid,
+                    preedit_rendered: &mut preedit_rendered,
+                    preedit_caret_back: &mut preedit_caret_back,
+                    shown_words: &mut shown_words,
+                    last_commit: &mut last_commit,
+                    pending_correction: &mut pending_correction,
+                    encoding,
+                    learning_enabled,
+                    state: ipc_state.as_deref(),
+                    injection: &injection_lock,
+                    caret: caret_tracker.as_ref(),
+                    caret_generation: &mut last_anchor_generation,
+                    recent: &mut recent,
+                };
+                cancel_composition(&mut ctx);
+            }
+            if ghost.visible {
+                ghost.hide();
+                if let Some(window) = popup.as_mut() {
+                    window.hide();
+                }
+            }
+            ghost_until_ms = 0;
+        }
+
         // Mouse selection: a popup click (queued without activation) commits
         // that row through the same select_digit path as the digit keys. The
         // queue is drained before the key drain so a click and a keystroke in
@@ -3052,6 +3187,7 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                     injection: &injection_lock,
                     caret: caret_tracker.as_ref(),
                     caret_generation: &mut last_anchor_generation,
+                    recent: &mut recent,
                 };
                 if let Some(commit) = ctx.session.select_digit(index) {
                     do_commit(&mut ctx, commit, roman, false, previous_word);
@@ -3086,6 +3222,7 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                 injection: &injection_lock,
                 caret: caret_tracker.as_ref(),
                 caret_generation: &mut last_anchor_generation,
+                recent: &mut recent,
             };
             handle_key(
                 KeyInput {
@@ -3151,7 +3288,10 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         if let Some(state) = ipc_state.as_deref() {
             state.ai().reap();
         }
-        std::thread::sleep(Duration::from_millis(5));
+        // Tight poll only while composing or showing a ghost; idle halves
+        // the wakeups (and the foreground-window probes that ride along).
+        let idle_poll = !session.is_composing() && !ghost.visible;
+        std::thread::sleep(Duration::from_millis(if idle_poll { 10 } else { 5 }));
     }
 
     if let Some(state) = ipc_state.as_deref() {
@@ -3757,6 +3897,22 @@ mod tests {
             super::english_popup_action(Some(false), true, true),
             EnglishPopupAction::Hide
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clicks_outside_the_card_retire_it() {
+        let rect = Some((100, 200, 300, 260));
+        // On the card (including its top-left corner) is not outside.
+        assert!(!super::click_outside_popup(rect, 150, 220));
+        assert!(!super::click_outside_popup(rect, 100, 200));
+        // Just past each edge is outside.
+        assert!(super::click_outside_popup(rect, 99, 220));
+        assert!(super::click_outside_popup(rect, 300, 220));
+        assert!(super::click_outside_popup(rect, 150, 199));
+        assert!(super::click_outside_popup(rect, 150, 260));
+        // No card on screen: every click is outside.
+        assert!(super::click_outside_popup(None, 150, 220));
     }
 
     #[cfg(windows)]

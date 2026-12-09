@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Okkhor AI worker.
 //!
 //! A separate no-window process that owns the provider client. The daemon talks

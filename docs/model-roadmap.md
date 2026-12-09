@@ -72,9 +72,9 @@ student**.
 | Model | Top-1 | Top-5 | Size |
 | --- | ---: | ---: | ---: |
 | Bangla 1B teacher | 16.70 % | 33.67 % | 946 MB fp32 |
-| Bangla int8 student (KD) | 16.58 % | 32.95 % | 326 MB |
+| Bangla int8 student (KD) | 16.58 % | 32.95 % | 174 MB |
 | English 1B teacher | 19.60 % | 37.70 % | 946 MB fp32 |
-| English int8 student (KD) | 19.18 % | 36.83 % | 323 MB |
+| English int8 student (KD) | 19.18 % | 36.83 % | 171 MB |
 
 Both students beat their bigram priors by 11-18 points on the pairs the prior
 can answer. The 180-220 MB target was not met because `OKNM` v1 stores

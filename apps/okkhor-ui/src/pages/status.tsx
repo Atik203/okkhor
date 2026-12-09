@@ -1,11 +1,14 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { listen } from "@tauri-apps/api/event";
 import {
   BookOpenText,
+  Download,
   Keyboard,
   Languages,
   Pause,
   Play,
+  RefreshCw,
   Settings2,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -35,6 +38,138 @@ function LoadingSkeleton() {
         />
       ))}
     </div>
+  );
+}
+
+function formatSize(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
+}
+
+function UpdateCard({ currentVersion }: { currentVersion: string }) {
+  const [checking, setChecking] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [progress, setProgress] = useState<{ downloaded: number; total: number } | null>(null);
+  const [info, setInfo] = useState<import("../lib/ipc").UpdateInfo | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const unlisten = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    let disposed = false;
+    void listen<import("../lib/ipc").UpdateProgress>("okkhor:update-progress", (event) => {
+      if (!disposed) setProgress(event.payload);
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten.current = stop;
+      })
+      .catch(() => {
+        // Outside Tauri (tests, browser preview) there is no event bridge.
+      });
+    return () => {
+      disposed = true;
+      unlisten.current?.();
+    };
+  }, []);
+
+  const check = async () => {
+    setChecking(true);
+    setMessage(null);
+    try {
+      const latest = await api.checkUpdate();
+      setInfo(latest);
+    } catch (error) {
+      toast.error(describeError(error));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const install = async () => {
+    setInstalling(true);
+    setProgress({ downloaded: 0, total: 1 });
+    try {
+      const text = await api.installUpdate();
+      setMessage(text);
+      toast.success(text);
+    } catch (error) {
+      toast.error(describeError(error));
+    } finally {
+      setInstalling(false);
+    }
+  };
+
+  const percent =
+    progress && progress.total > 0
+      ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100))
+      : 0;
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Updates</CardTitle>
+      </CardHeader>
+      <CardContent className="grid gap-3">
+        <dl className="divide-y divide-neutral-100 dark:divide-neutral-800">
+          <Row label="Installed version" value={currentVersion} />
+        </dl>
+        {info?.update_available ? (
+          <p className="text-sm text-neutral-600 dark:text-neutral-300">
+            Version {info.latest_version} is available
+            {info.install_kind === "installer" && info.installer
+              ? ` (${formatSize(info.installer.size)})`
+              : info.portable
+                ? ` (${formatSize(info.portable.size)})`
+                : ""}
+            . Updating keeps your learned words, settings and models on this PC.
+          </p>
+        ) : info && !info.update_available ? (
+          <p className="text-sm text-neutral-600 dark:text-neutral-300">
+            You are on the latest version.
+          </p>
+        ) : (
+          <p className="text-sm text-neutral-600 dark:text-neutral-300">
+            Checks GitHub Releases when you ask. Your learned words, settings
+            and models stay on this PC across updates.
+          </p>
+        )}
+        {installing && progress ? (
+          <div className="grid gap-1" aria-label="Download progress">
+            <div className="h-2 overflow-hidden rounded bg-neutral-200 dark:bg-neutral-800">
+              <div
+                className="h-full bg-teal-600 transition-[width]"
+                style={{ width: `${percent}%` }}
+              />
+            </div>
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              Downloading… {percent}%
+            </p>
+          </div>
+        ) : null}
+        {message ? (
+          <p className="text-sm text-neutral-600 dark:text-neutral-300">{message}</p>
+        ) : null}
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            disabled={checking || installing}
+            onClick={() => void check()}
+          >
+            <RefreshCw aria-hidden="true" />
+            {checking ? "Checking…" : "Check for updates"}
+          </Button>
+          {info?.update_available ? (
+            <Button disabled={installing} onClick={() => void install()}>
+              <Download aria-hidden="true" />
+              {installing
+                ? "Downloading…"
+                : info.install_kind === "installer"
+                  ? "Download and install"
+                  : "Download portable update"}
+            </Button>
+          ) : null}
+        </div>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -214,6 +349,8 @@ export default function StatusPage({ readOnly }: { readOnly: boolean }) {
       </div>
 
       <div className="grid min-w-0 gap-4">
+        <UpdateCard currentVersion={status.daemon_version} />
+
         <Card>
           <CardHeader>
             <CardTitle>Words and startup</CardTitle>

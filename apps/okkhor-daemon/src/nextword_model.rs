@@ -5,8 +5,10 @@
 //! because it reads a few hundred megabytes; the typing path only ever sees a
 //! ready `Option<&NextWordModel>`.
 
-use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use okkhor_core::Language;
 use okkhor_engine::nextword::{ModelError, NextWordModel, merge_next_words};
@@ -33,53 +35,126 @@ fn threshold(language: Language, context_len: usize) -> f32 {
     }
 }
 
-/// Models available to the daemon.
-#[derive(Default)]
+/// Models available to the daemon, loaded lazily per language.
+///
+/// Each container is a few hundred megabytes. Loading both at startup commits
+/// all of it to RAM (and reads it all from disk) even for a user who only ever
+/// types one language, so a language loads on its own thread the first time it
+/// is actually used (`ensure`) and, on Windows, is file-mapped demand-paged
+/// instead of read into a leaked buffer. Until a model is ready — or when the
+/// file is absent/corrupt — `get` returns `None` and the prior path answers.
 pub struct Models {
-    pub bangla: Option<NextWordModel>,
-    pub english: Option<NextWordModel>,
+    dir: Option<PathBuf>,
+    bangla: OnceLock<Option<NextWordModel>>,
+    english: OnceLock<Option<NextWordModel>>,
+    bangla_started: AtomicBool,
+    english_started: AtomicBool,
 }
 
 impl Models {
-    /// Load `<dir>/onet-bn-i8.oknm` and `<dir>/onet-en-i8.oknm`.
-    ///
-    /// Bytes are leaked on purpose: the daemon holds the model for its whole
-    /// life, and the reader borrows from the blob.
-    pub fn load(dir: &Path) -> (Self, Vec<(&'static str, ModelError)>) {
-        let mut models = Self::default();
-        let mut failures = Vec::new();
-        for (name, language) in [
-            ("onet-bn-i8.oknm", Language::Bangla),
-            ("onet-en-i8.oknm", Language::English),
-        ] {
-            let path = dir.join(name);
-            if !path.is_file() {
-                continue;
-            }
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let blob: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-                    match NextWordModel::parse(blob) {
-                        Ok(model) if model.language() == language => match language {
-                            Language::Bangla => models.bangla = Some(model),
-                            Language::English => models.english = Some(model),
-                        },
-                        Ok(_) => failures.push(("model_language", ModelError::BadHeader)),
-                        Err(error) => failures.push(("model_parse", error)),
+    pub fn new(dir: Option<PathBuf>) -> Self {
+        Self {
+            dir,
+            bangla: OnceLock::new(),
+            english: OnceLock::new(),
+            bangla_started: AtomicBool::new(false),
+            english_started: AtomicBool::new(false),
+        }
+    }
+
+    fn file_name(language: Language) -> &'static str {
+        match language {
+            Language::Bangla => "onet-bn-i8.oknm",
+            Language::English => "onet-en-i8.oknm",
+        }
+    }
+
+    /// Start loading `language` on a worker thread, once. Never blocks.
+    pub fn ensure(self: &std::sync::Arc<Self>, language: Language) {
+        let started = match language {
+            Language::Bangla => &self.bangla_started,
+            Language::English => &self.english_started,
+        };
+        if started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(dir) = self.dir.clone() else {
+            let _ = self.slot(language).set(None);
+            return;
+        };
+        let owner = std::sync::Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("okkhor-model-load".to_owned())
+            .spawn(move || {
+                let loaded = Self::load_language(&dir, language);
+                let _ = owner.slot(language).set(loaded);
+            });
+        if spawned.is_err() {
+            let _ = self.slot(language).set(None);
+        }
+    }
+
+    fn slot(&self, language: Language) -> &OnceLock<Option<NextWordModel>> {
+        match language {
+            Language::Bangla => &self.bangla,
+            Language::English => &self.english,
+        }
+    }
+
+    /// Load one container synchronously (worker thread and tests).
+    fn load_language(dir: &std::path::Path, language: Language) -> Option<NextWordModel> {
+        let path = dir.join(Self::file_name(language));
+        if !path.is_file() {
+            return None;
+        }
+        let blob = load_blob(&path)?;
+        match NextWordModel::parse(blob) {
+            Ok(model) if model.language() == language => {
+                eprintln!(
+                    "next-word model: {} ready",
+                    match language {
+                        Language::Bangla => "bn",
+                        Language::English => "en",
                     }
-                }
-                Err(_) => failures.push(("model_read", ModelError::Truncated)),
+                );
+                Some(model)
+            }
+            Ok(_) => {
+                eprintln!("next-word model: model_language");
+                None
+            }
+            Err(error) => {
+                eprintln!("next-word model: {}", error_code_name(&error));
+                None
             }
         }
-        (models, failures)
     }
 
     pub fn get(&self, language: Language) -> Option<&NextWordModel> {
-        match language {
-            Language::Bangla => self.bangla.as_ref(),
-            Language::English => self.english.as_ref(),
-        }
+        self.slot(language).get().and_then(|slot| slot.as_ref())
     }
+}
+
+fn error_code_name(error: &ModelError) -> &'static str {
+    match error {
+        ModelError::Truncated => "model_read",
+        ModelError::BadMagic => "model_parse",
+        ModelError::BadVersion => "model_parse",
+        ModelError::BadHeader => "model_parse",
+        ModelError::BadTensor => "model_parse",
+        ModelError::BadText => "model_parse",
+    }
+}
+
+/// Process-lifetime bytes for one container: a read-only file mapping on
+/// Windows (untouched pages stay on disk), a leaked read elsewhere.
+fn load_blob(path: &std::path::Path) -> Option<&'static [u8]> {
+    #[cfg(windows)]
+    if let Ok(mapped) = okkhor_win::map_file_readonly(path) {
+        return Some(mapped);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(Box::leak(bytes.into_boxed_slice()))
 }
 
 /// The last committed words, newest last.
@@ -121,8 +196,11 @@ impl Recent {
 /// Ghost candidates for one language.
 ///
 /// With a model and some context: model top-50, confidence gate, then a boost
-/// for pairs the user has actually typed. Without a model (or before any word
-/// is known) the shipped `OKNW` prior and Smriti decide, exactly as before.
+/// for patterns the user has actually typed (bigram + two-word trigram). When
+/// the model is not confident, a repeated personal pattern still earns the
+/// hint on its own — the gate must not discard what the user taught the
+/// engine. Without a model (or before any word is known) the shipped `OKNW`
+/// prior and Smriti decide, exactly as before.
 pub fn candidates(
     model: Option<&NextWordModel>,
     smriti: &Smriti,
@@ -148,14 +226,33 @@ pub fn candidates(
     let Some((_, top_probability)) = ranked.first() else {
         return Vec::new();
     };
+
+    let two_back = recent.context(2);
+    let previous_previous = if two_back.len() >= 2 {
+        Some(two_back[two_back.len() - 2])
+    } else {
+        None
+    };
+
     if *top_probability < threshold(language, context.len()) {
-        return Vec::new();
+        // The model is unsure, but a pattern the user has typed repeatedly
+        // is evidence of its own: two-word contexts first, then bigrams.
+        let mut words: Vec<String> = Vec::new();
+        if let Some(before) = previous_previous {
+            for (word, count) in smriti.next_words_after(language, before, previous, limit) {
+                if count >= 2 && !words.contains(&word) {
+                    words.push(word);
+                }
+            }
+        }
+        for (word, count) in smriti.next_words(language, previous, limit) {
+            if count >= 2 && words.len() < limit && !words.contains(&word) {
+                words.push(word);
+            }
+        }
+        return words;
     }
 
-    let local: HashMap<String, u64> = smriti
-        .next_words(language, previous, 64)
-        .into_iter()
-        .collect();
     let mut scored: Vec<(f32, &str)> = ranked
         .iter()
         .filter_map(|(id, probability)| {
@@ -163,10 +260,12 @@ pub fn candidates(
             if word.is_empty() || word.starts_with('<') {
                 return None;
             }
-            let boost = local
-                .get(word)
-                .map(|count| 0.35 * ((*count as f32) + 1.0).ln())
-                .unwrap_or(0.0);
+            let pattern = smriti.pattern_count(language, previous, previous_previous, word);
+            let boost = if pattern > 0 {
+                0.5 * ((pattern as f32) + 1.0).ln()
+            } else {
+                0.0
+            };
             Some((probability.max(1e-12).ln() + boost, word))
         })
         .collect();
@@ -216,9 +315,19 @@ mod tests {
 
     #[test]
     fn missing_model_directory_is_not_an_error() {
-        let (models, failures) = Models::load(Path::new("Z:\\definitely-missing"));
-        assert!(models.bangla.is_none());
-        assert!(failures.is_empty());
+        let models =
+            std::sync::Arc::new(Models::new(Some(PathBuf::from("Z:\\definitely-missing"))));
+        // Nothing loaded yet, and a synchronous load of a missing file is a
+        // clean `None` (the caller then falls back to the bigram prior).
+        assert!(models.get(Language::Bangla).is_none());
+        assert!(
+            Models::load_language(
+                std::path::Path::new("Z:\\definitely-missing"),
+                Language::English
+            )
+            .is_none()
+        );
+        models.ensure(Language::Bangla);
     }
 
     #[test]

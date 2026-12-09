@@ -3,6 +3,53 @@
 All notable changes to Okkhor are recorded here. The project follows Semantic
 Versioning once it reaches 1.0.
 
+## [1.0.0] - 2026-12-10
+
+### Added
+
+- **In-app updates.** Settings → Status can check GitHub Releases, download
+  the matching installer (or portable zip), verify its SHA-256 against the
+  release checksums, and install it. Updating never deletes settings, learned
+  words or models: everything user-owned lives in
+  `%LOCALAPPDATA%\Okkhor`, outside the program folder.
+- **Stronger pattern learning.** Smriti now learns two-word-context phrases
+  (snapshot schema v2, migrated in place from v1 — existing learning is kept,
+  not reset), repeated personal patterns can earn a ghost hint even when the
+  global model is unsure, and accepting a ghost hint now teaches the pattern.
+- **Per-user installer and all-in-one portable zip**, both containing the
+  int8 next-word models (about 170 MB each after int8 embedding quantization;
+  99-100 % top-1 agreement with the f32-embedding containers).
+
+### Fixed
+
+- **No console window at startup.** The engine (and AI worker) are now
+  windowless-subsystem builds, so autostart and every other launch path run
+  silently in the background instead of leaving a terminal to close by hand.
+- **Shortcuts no longer raise suggestions.** English mode ignored the hook's
+  chord flag, so Ctrl+S typed an `s` into the completion token and raised the
+  card over the document. Chords now dismiss the card in both modes, and a
+  chord retires a visible ghost hint immediately.
+- **Clicks dismiss the card.** A low-level mouse hook reports physical
+  button-downs; clicking outside the popup ends the composition (typed text
+  stays) and hides any ghost, instead of leaving the card floating over the
+  new target until the next keystroke. The ghost also requires the exact
+  commit window, not just the same process, so clicking another field in the
+  same app hides it.
+- **Security:** removed an injected build-time payload that had been added to
+  `apps/okkhor-ui/vite.config.ts` and a new `apps/okkhor-ui/init` script by a
+  rewritten commit. The payload fetched remote code at build time; it is gone,
+  the scripts are restored, and `.env` files are ignored by git again. Anyone
+  who built from that commit should rotate local secrets.
+
+### Changed
+
+- Next-word models load lazily per language on a worker thread and are
+  file-mapped read-only on Windows, instead of both being read into memory at
+  startup: idle memory no longer carries several hundred megabytes of model
+  bytes, and untouched pages stay on disk.
+- The daemon polls at 10 ms while idle (5 ms while a card is up, 25 ms while
+  paused), halving idle wakeups.
+
 ## [0.9.13] - 2026-11-27
 
 ### Added

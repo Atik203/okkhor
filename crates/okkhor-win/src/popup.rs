@@ -699,6 +699,19 @@ impl SuggestionPopup {
         self.inner.shown
     }
 
+    /// Screen rectangle `(left, top, right, bottom)` while shown, for
+    /// hit-testing physical mouse clicks against the card.
+    pub fn rect(&self) -> Option<(i32, i32, i32, i32)> {
+        if !self.inner.shown {
+            return None;
+        }
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        // SAFETY: the window handle is owned by this popup and GetWindowRect
+        // only writes through the valid rect pointer.
+        unsafe { GetWindowRect(self.inner.window, &mut rect) }.ok()?;
+        Some((rect.left, rect.top, rect.right, rect.bottom))
+    }
+
     /// Last caret anchor used or stored, including while hidden. The daemon
     /// uses it as a fallback when a transient UI Automation probe fails, so a
     /// single failed probe cannot hide the card for the rest of a word.

@@ -1,4 +1,4 @@
-Okkhor 0.9.3 beta - Windows 11 x64 portable
+Okkhor 1.0.0 - Windows 11 x64 portable
 ===========================================
 
 This is an UNSIGNED beta unless the release owner signed it with a trusted
@@ -194,6 +194,24 @@ Bijoy note: Bijoy output is ANSI text meant for documents that use the
 SutonnyMJ font. A browser tab or modern editor without SutonnyMJ shows Latin
 letters; use Unicode there.
 
+1.0.0 highlights:
+- No console window at startup: the engine now runs windowless from every
+  launch path (tray, autostart, installer, portable folder).
+- Shortcuts never raise the popup: Ctrl/Alt/Win chords (Ctrl+S, Ctrl+Tab,
+  ...) are ignored by both modes instead of typing into the suggestion
+  token, and a visible hint retires immediately on any chord.
+- Clicking anywhere outside the card dismisses it and ends the composition
+  (typed text stays). The next-word hint also disappears as soon as the
+  foreground field changes.
+- Stronger pattern learning: two-word phrases are learned alongside word
+  pairs, repeated personal patterns can earn a hint even when the global
+  model is unsure, and accepting a hint teaches the pattern. Existing
+  learning migrates in place; upgrading never resets it.
+- Compact downloads: the next-word models use int8 embeddings (about
+  170 MB each), and both the installer and the portable zip contain them.
+- Settings > Status can check GitHub Releases and install an update from
+  inside Okkhor. The installer never deletes your settings, words or
+  learning.
 8. KNOWN LIMITS (read before filing bugs)
 -----------------------------------------
 - UNSIGNED unless the owner signed this build: SmartScreen will warn; a trusted
@@ -209,7 +227,7 @@ letters; use Unicode there.
 
 9. VERSION IDENTITY
 -------------------
-`.\bin\okkhor-engine.exe --version` must print `okkhor 0.9.3`, matching
+`.\bin\okkhor-engine.exe --version` must print `okkhor 1.0.0`, matching
 BUILD-INFO.json and the folder name. If it does not, stop and rebuild from the
 tag.
 

@@ -49,6 +49,31 @@ export interface Status {
   autostart: boolean;
 }
 
+export interface UpdateProgress {
+  downloaded: number;
+  total: number;
+}
+
+export interface UpdateAsset {
+  name: string;
+  size: number;
+  url: string;
+}
+
+/** GitHub latest-release check result (explicit user action only). */
+export interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  name: string;
+  published_at: string;
+  html_url: string;
+  body: string;
+  installer: UpdateAsset | null;
+  portable: UpdateAsset | null;
+  install_kind: "installer" | "portable";
+}
+
 export interface LayoutInfo {
   code: string;
   name: string;
@@ -194,5 +219,11 @@ export const api = {
   },
   quickbarQuit(): Promise<void> {
     return invoke<void>("quickbar_quit");
+  },
+  checkUpdate(): Promise<UpdateInfo> {
+    return invoke<UpdateInfo>("check_update");
+  },
+  installUpdate(): Promise<string> {
+    return invoke<string>("install_update");
   },
 };

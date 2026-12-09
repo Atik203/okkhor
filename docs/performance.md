@@ -454,6 +454,32 @@ budgeted at 10-100 ms; it never runs on the keydown path. The numbers are from
 the dev machine, not the reference desktop, so re-run them there before a
 release claim.
 
+## 1.0.0 input-path hardening
+
+Measured/observed on the development machine (release build). The budgets
+above are unchanged; this section records how the new paths stay inside them.
+
+- **Startup:** the engine and AI worker are windowless-subsystem builds, so
+  no launch path (tray, autostart, installer, portable) can open a console.
+  Cold start is unchanged except that next-word models no longer parse at
+  boot: each language loads lazily on its own thread on first use, and the
+  containers are file-mapped read-only, so idle committed memory no longer
+  includes ~650 MB of model bytes. `predict` still costs ~20 ms on demand
+  (same table as the 0.10 section above, re-measured after int8 embedding
+  quantization: p99 ≈ 22 ms both languages).
+- **Shortcut/click hygiene:** the hook records `chord` at key time (unchanged),
+  and both modes now honour it — English previously typed chorded letters into
+  its completion token. A `WH_MOUSE_LL` hook on the existing hook thread
+  enqueues physical button-down points (bounded `try_send`, never swallowed);
+  the daemon worker retires composition/ghost/English state on an outside
+  click within one poll. The callback itself does no work beyond the enqueue.
+- **Poll cadence:** daemon loop sleeps 5 ms while a card is up, 10 ms idle,
+  25 ms paused (was a flat 5 ms), halving idle wakeups and foreground probes.
+- **Downloads:** int8 embeddings shrink each container to ~171-174 MB
+  (top-1 agreement with the f32-embedding containers: 99.2 % Bangla,
+  100 % English on 400 seeded random contexts each). Installer/portable
+  sizes are recorded with the 1.0.0 release.
+
 ## Release gates
 
 - No release if p99 keydown -> injection regresses by more than 10% without an

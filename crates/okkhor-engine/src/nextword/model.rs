@@ -299,6 +299,7 @@ impl NextWordModel {
         let embed = self.embed;
         let mut x = vec![0.0f32; self.context * d];
         let emb = self.tensor("emb.weight");
+        let emb_scale = self.tensor("emb.weight.scale");
         let proj_b = self.tensor("proj.bias");
         let pad = self.context.saturating_sub(context.len());
         let mut staged = vec![0.0f32; self.context * embed];
@@ -309,9 +310,21 @@ impl NextWordModel {
                 context[position - pad] as usize
             };
             let id = id.min(self.vocab.saturating_sub(1));
-            let start = id * embed;
-            for index in 0..embed {
-                staged[position * embed + index] = read_f32(emb, start + index);
+            let destination = &mut staged[position * embed..(position + 1) * embed];
+            if emb_scale.is_empty() {
+                let start = id * embed;
+                for (index, slot) in destination.iter_mut().enumerate() {
+                    *slot = read_f32(emb, start + index);
+                }
+            } else {
+                // Per-row int8 embeddings: each row is scaled by its own
+                // f32 scale, matching the exporter's dequantization.
+                let start = id * embed;
+                let scale = read_f32(emb_scale, id);
+                for (index, slot) in destination.iter_mut().enumerate() {
+                    let byte = emb.get(start + index).copied().unwrap_or(0);
+                    *slot = f32::from(i8::from_le_bytes([byte])) * scale;
+                }
             }
         }
         self.project("proj.weight", embed, &staged, self.context, &mut x);

@@ -21,6 +21,8 @@ mod caret;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
+pub mod filemap;
+#[cfg(windows)]
 mod hotkey;
 #[cfg(windows)]
 mod popup;
@@ -64,6 +66,8 @@ pub use caret::{
     CaretAnchor, CaretSample, CaretTracker, DpiError, PopupPlacement, caret_anchor,
     enable_per_monitor_dpi_awareness, focused_element_is_password, place_popup,
 };
+#[cfg(windows)]
+pub use filemap::{FileMapError, map_file_readonly};
 #[cfg(windows)]
 pub use hotkey::{GlobalHotkey, HotkeyError, HotkeySpec, ModeBinding, ModeHotkey, PauseHotkey};
 #[cfg(windows)]

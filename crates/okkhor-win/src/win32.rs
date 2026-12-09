@@ -21,9 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallNextHookEx, DispatchMessageW, GUITHREADINFO, GetClassNameW,
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowThreadProcessId, HC_ACTION,
-    KBDLLHOOKSTRUCT, MSG, PostMessageW, PostThreadMessageW, SW_SHOW, SetForegroundWindow,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_CHAR,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostMessageW, PostThreadMessageW, SW_SHOW,
+    SetForegroundWindow, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::clipboard::ClipboardGuard;
@@ -44,6 +45,12 @@ pub fn set_inline_rendered(rendered: bool) {
 /// One process-wide hook queue. The daemon starts the hook once for its
 /// lifetime; restart requires a new process.
 static HOOK_TX: OnceLock<SyncSender<KeyEvent>> = OnceLock::new();
+
+/// Physical mouse button-down points (screen coordinates), published by the
+/// mouse hook on the same hook thread. The daemon uses them to notice that the
+/// user clicked somewhere else and to retire popup/ghost state immediately
+/// instead of leaving a card floating over the new target.
+static MOUSE_TX: OnceLock<SyncSender<(i32, i32)>> = OnceLock::new();
 
 /// Whether the hook forwards events to the consumer. Pass-through is always
 /// preserved; disabling capture only stops enqueueing.
@@ -162,6 +169,7 @@ pub struct WindowsKeyboardHook {
     thread_id: Option<u32>,
     thread: Option<JoinHandle<()>>,
     events: Option<Receiver<KeyEvent>>,
+    mouse_events: Option<Receiver<(i32, i32)>>,
 }
 
 impl WindowsKeyboardHook {
@@ -172,6 +180,13 @@ impl WindowsKeyboardHook {
     /// Receive one pending key event without blocking.
     pub fn try_next(&self) -> Option<KeyEvent> {
         self.events.as_ref()?.try_recv().ok()
+    }
+
+    /// Receive one queued physical mouse button-down point without blocking.
+    /// Points arrive in arrival order; a full queue drops the newest point
+    /// (the callback never blocks on the consumer).
+    pub fn try_next_click_point(&self) -> Option<(i32, i32)> {
+        self.mouse_events.as_ref()?.try_recv().ok()
     }
 
     pub fn is_running(&self) -> bool {
@@ -224,6 +239,9 @@ impl KeyboardHook for WindowsKeyboardHook {
         HOOK_TX
             .set(event_tx)
             .map_err(|_| HookError::AlreadyStarted)?;
+        let (mouse_tx, mouse_rx) = mpsc::sync_channel(128);
+        // A second start attempt fails at HOOK_TX above, so this cannot race.
+        let _ = MOUSE_TX.set(mouse_tx);
 
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -236,6 +254,7 @@ impl KeyboardHook for WindowsKeyboardHook {
                 self.thread_id = Some(thread_id);
                 self.thread = Some(thread);
                 self.events = Some(event_rx);
+                self.mouse_events = Some(mouse_rx);
                 Ok(())
             }
             Ok(Err(error)) => {
@@ -259,6 +278,7 @@ impl KeyboardHook for WindowsKeyboardHook {
             let _ = thread.join();
         }
         self.events = None;
+        self.mouse_events = None;
     }
 }
 
@@ -305,7 +325,17 @@ fn run_hook_thread(ready_tx: mpsc::Sender<Result<u32, HookError>>) {
         }
     };
 
+    // SAFETY: mouse_proc has the required HOOKPROC signature and runs only
+    // while this message loop pumps. A failure here is not fatal: keyboard
+    // capture still works and the daemon falls back to focus tracking.
+    let mouse_hook =
+        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(module.into()), 0).ok() };
+
     if ready_tx.send(Ok(thread_id)).is_err() {
+        if let Some(mouse_hook) = mouse_hook {
+            // SAFETY: hook was returned by SetWindowsHookExW and is installed.
+            let _ = unsafe { UnhookWindowsHookEx(mouse_hook) };
+        }
         // SAFETY: hook was returned by SetWindowsHookExW and is still installed.
         let _ = unsafe { UnhookWindowsHookEx(hook) };
         return;
@@ -325,8 +355,37 @@ fn run_hook_thread(ready_tx: mpsc::Sender<Result<u32, HookError>>) {
         }
     }
 
+    if let Some(mouse_hook) = mouse_hook {
+        // SAFETY: hook was installed above and has not been released.
+        let _ = unsafe { UnhookWindowsHookEx(mouse_hook) };
+    }
     // SAFETY: hook was installed above and has not been released.
     let _ = unsafe { UnhookWindowsHookEx(hook) };
+}
+
+/// Low-level mouse hook: enqueue physical button-down points and always pass
+/// the event through. Never swallows, never blocks (bounded `try_send`).
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && lparam.0 != 0 {
+        let is_button_down = matches!(
+            wparam.0 as u32,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+        );
+        if is_button_down && CAPTURE_ENABLED.load(Ordering::Relaxed) {
+            // SAFETY: for HC_ACTION, Windows passes a valid MSLLHOOKSTRUCT
+            // pointer in lparam for a WH_MOUSE_LL callback. Null was checked.
+            let data = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+            // LLMHF_INJECTED (0x01): our own synthetic clicks are not user
+            // intent and must not retire a composition.
+            if data.flags & 0x01 == 0
+                && let Some(queue) = MOUSE_TX.get()
+            {
+                let _ = queue.try_send((data.pt.x, data.pt.y));
+            }
+        }
+    }
+    // SAFETY: forwarding the event is required for pass-through behavior.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
