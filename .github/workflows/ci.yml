@@ -58,6 +58,9 @@ jobs:
           cache: npm
           cache-dependency-path: apps/okkhor-ui/package-lock.json
 
+      - name: Payload gate
+        run: ./scripts/check-payload-gate.ps1
+
       - name: Install JS deps
         run: npm ci
         working-directory: apps/okkhor-ui
