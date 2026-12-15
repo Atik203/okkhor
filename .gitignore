@@ -8,14 +8,11 @@
 **/*.redb
 **/*.redb.tmp
 **/*.tmp
-.env
-.env.*
 !.env.example
 node_modules/
 apps/okkhor-ui/dist/
 apps/okkhor-ui/src-tauri/target/
 .idea/
-.vscode/
 bench-out/
 dist/
 data/imported/
@@ -25,3 +22,4 @@ apps/okkhor-ui/src-tauri/gen/
 scripts/__pycache__/
 *.pyc
 target-rel2/
+config.bat
