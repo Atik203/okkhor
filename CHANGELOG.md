@@ -3,6 +3,20 @@
 All notable changes to Okkhor are recorded here. The project follows Semantic
 Versioning once it reaches 1.0.
 
+## [1.0.4] - 2026-12-16
+
+### Fixed
+
+- **Quick bar no longer clips its right-side buttons** (1.0.3 regression).
+  The shell still sized the expanded bar with the old 340 px width constant
+  (clamped to 400 px), and the new encoding chip pushed the on-screen
+  keyboard, hide, settings, and exit buttons past the clipped edge. The
+  expanded bar is now 480 px by default (440–600 px range), the encoding
+  toggle is a compact glyph button (`U` / `বি`), and the remembered width is
+  restored after expanding from the collapsed orb. Legacy saved widths below
+  440 px widen once. All nine controls, including the red power button at
+  the far right, are visible at the default width.
+
 ## [1.0.3] - 2026-12-10
 
 ### Added

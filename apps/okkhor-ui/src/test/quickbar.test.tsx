@@ -6,6 +6,7 @@ import type { QuickbarSnapshot } from "../lib/ipc";
 
 const invokeMock = vi.fn();
 const startResizeMock = vi.fn(() => Promise.resolve());
+const setSizeMock = vi.fn(() => Promise.resolve());
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
@@ -15,7 +16,7 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     outerPosition: () => Promise.resolve({ x: 0, y: 0 }),
     setPosition: () => Promise.resolve(),
-    setSize: () => Promise.resolve(),
+    setSize: (size: unknown) => setSizeMock(size),
     startResizeDragging: startResizeMock,
     scaleFactor: () => Promise.resolve(1),
   }),
@@ -106,6 +107,7 @@ function mockOnline(snapshot: QuickbarSnapshot = ONLINE) {
 describe("quick bar", () => {
   beforeEach(() => {
     invokeMock.mockReset();
+    setSizeMock.mockReset();
   });
 
   test("keeps only the typing-surface controls", async () => {
@@ -365,7 +367,7 @@ describe("quick bar", () => {
     mockOnline();
     const { container } = renderPage();
     const bar = await screen.findByRole("toolbar", { name: "Okkhor quick bar" });
-    // Responsive canvas: fills the fixed 340x52 window, never scrolls.
+    // Responsive canvas: fills the fixed 480x52 window, never scrolls.
     expect(bar.className).toContain("w-full");
     expect(bar.className).toContain("h-[52px]");
     expect(bar.className).toContain("overflow-hidden");
@@ -388,6 +390,37 @@ describe("quick bar", () => {
     expect(ring?.className).toContain("h-[44px]");
     expect(ring?.className).toContain("overflow-hidden");
     expect(orb.className).toContain("size-11");
+  });
+
+  test("encoding control is a compact glyph button that still cycles", async () => {
+    mockOnline();
+    renderPage();
+    const button = await screen.findByRole("button", {
+      name: "Switch output to Bijoy",
+    });
+    // 1.0.4: the chip lost its "Unicode"/"Bijoy" text label so the whole
+    // control row (including Exit at the right edge) fits in 480px.
+    expect(button).toHaveTextContent(/^U$/);
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("quickbar_cycle_encoding"),
+    );
+  });
+
+  test("legacy narrow saved width widens to the 1.0.4 default", async () => {
+    window.localStorage.setItem("okkhor.quickbar.width", "318");
+    try {
+      mockOnline();
+      renderPage();
+      await screen.findByRole("toolbar", { name: "Okkhor quick bar" });
+      await waitFor(() => expect(setSizeMock).toHaveBeenCalled());
+      expect(setSizeMock.mock.calls.at(-1)?.[0]).toMatchObject({
+        width: 480,
+        height: 52,
+      });
+    } finally {
+      window.localStorage.removeItem("okkhor.quickbar.width");
+    }
   });
 
   test("quickbar canvas lock constrains html/body without scrollbars", async () => {

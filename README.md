@@ -5,7 +5,7 @@ utility. The goal is a fast, local-first typing experience: immediate
 transliteration and suggestions, personalization that learns on the device, and
 AI features that never sit in the keystroke path.
 
-> Status: **1.0.3 shipped**. The full local dictionary, English completions,
+> Status: **1.0.4 shipped**. The full local dictionary, English completions,
 > caret-following popup, Smriti personalization (word, pair, bigram and
 > two-word phrase patterns), the Tier 1 reranker (default-off), and the
 > opt-in isolated AI rewrite worker are all in the live build, along with

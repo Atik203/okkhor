@@ -14,8 +14,10 @@
 
 use serde::Serialize;
 
-/// Logical size of the expanded bar (matches `tauri.conf.json`).
-pub const QUICKBAR_LOGICAL_W: u32 = 340;
+/// Logical size of the expanded bar (matches `tauri.conf.json` and
+/// `quickbar.tsx` `DEFAULT_WIDTH`). The expanded bar carries nine controls;
+/// 340 was the old two-chip width and clipped the right-side buttons.
+pub const QUICKBAR_LOGICAL_W: u32 = 480;
 /// Logical height of the expanded bar (matches `tauri.conf.json`).
 pub const QUICKBAR_LOGICAL_H: u32 = 52;
 /// Logical size of the collapsed orb (square).
@@ -231,7 +233,7 @@ mod tests {
             1.0,
             EDGE_MARGIN_LOGICAL,
         );
-        assert_eq!((x, y), (1920 - 340 - 12, 12));
+        assert_eq!((x, y), (1920 - 480 - 12, 12));
     }
 
     #[test]
@@ -244,7 +246,7 @@ mod tests {
             1.5,
             EDGE_MARGIN_LOGICAL,
         );
-        assert_eq!((x, y), (1920 - 510 - 18, 18));
+        assert_eq!((x, y), (1920 - 720 - 18, 18));
         let (ox, oy) = quickbar_top_right_physical(
             (0, 0),
             (1920, 1080),
@@ -264,7 +266,7 @@ mod tests {
             1.0,
             EDGE_MARGIN_LOGICAL,
         );
-        assert_eq!((x, y), (-1920 + 1920 - 340 - 12, 12));
+        assert_eq!((x, y), (-1920 + 1920 - 480 - 12, 12));
     }
 
     #[test]
@@ -277,7 +279,7 @@ mod tests {
                 scale,
                 EDGE_MARGIN_LOGICAL,
             );
-            assert_eq!((x, y), (1920 - 340 - 12, 12), "scale {scale}");
+            assert_eq!((x, y), (1920 - 480 - 12, 12), "scale {scale}");
         }
         // Tiny monitor: clamp onto the origin instead of going negative.
         let (x, y) = quickbar_top_right_physical(

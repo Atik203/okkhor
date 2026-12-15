@@ -36,10 +36,41 @@ import { cn } from "../lib/utils";
  */
 
 const WIDTH_KEY = "okkhor.quickbar.width";
-const MIN_WIDTH = 400;
-const MAX_WIDTH = 560;
+const MIN_WIDTH = 440;
+const MAX_WIDTH = 600;
 const DEFAULT_WIDTH = 480;
 const BAR_HEIGHT = 52;
+
+/** Remembered bar width, clamped to the resizable range. */
+function storedBarWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(WIDTH_KEY);
+    const value = Number(raw);
+    if (raw && Number.isFinite(value)) {
+      // The bar gained encoding/keyboard/hide controls in 1.0.3: widen
+      // narrower saved widths once instead of clipping them.
+      if (value < 440) {
+        return DEFAULT_WIDTH;
+      }
+      return Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(value)));
+    }
+  } catch {
+    // Storage disabled: the default width still applies.
+  }
+  return DEFAULT_WIDTH;
+}
+
+/** Resize the expanded bar back to the remembered width (after mount or
+ * after the shell re-expanded it at the default size). */
+function applyStoredBarWidth(): Promise<void> {
+  const stored = storedBarWidth();
+  if (Math.abs(window.innerWidth - stored) <= 1) {
+    return Promise.resolve();
+  }
+  return getCurrentWindow()
+    .setSize(new LogicalSize(stored, BAR_HEIGHT))
+    .catch(() => undefined);
+}
 function useSnapshot() {
   const query = useQuery({
     queryKey: ["quickbar"],
@@ -366,26 +397,7 @@ export default function QuickbarPage() {
   // reflow. The native resize drag runs on the window itself (no poll loop),
   // and the width is remembered locally between launches.
   React.useEffect(() => {
-    let stored = DEFAULT_WIDTH;
-    try {
-      const raw = window.localStorage.getItem(WIDTH_KEY);
-      const value = Number(raw);
-      if (raw && Number.isFinite(value)) {
-        stored = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(value)));
-        // The bar gained encoding/keyboard/hide controls in 1.0.3: widen
-        // narrower saved widths once instead of clipping them.
-        if (stored < 440) {
-          stored = DEFAULT_WIDTH;
-        }
-      }
-    } catch {
-      // Storage disabled: the default width still applies.
-    }
-    if (Math.abs(window.innerWidth - stored) > 1) {
-      void getCurrentWindow()
-        .setSize(new LogicalSize(stored, BAR_HEIGHT))
-        .catch(() => undefined);
-    }
+    void applyStoredBarWidth();
     const onResize = () => {
       const actual = Math.round(window.innerWidth);
       if (actual < MIN_WIDTH || actual > MAX_WIDTH) {
@@ -488,7 +500,11 @@ export default function QuickbarPage() {
   });
   const expand = useMutation({
     mutationFn: () => api.quickbarExpand(),
-    onSuccess: applySnapshot,
+    onSuccess: (snapshot) => {
+      applySnapshot(snapshot);
+      // The shell expands at the default width; restore the user's width.
+      void applyStoredBarWidth();
+    },
     onError: fail,
   });
   const cycleEncoding = useMutation({
@@ -522,7 +538,7 @@ export default function QuickbarPage() {
     return (
       <div
         aria-label="Loading quick bar"
-        className="flex h-[52px] w-[340px] items-center overflow-hidden px-4"
+        className="flex h-[52px] w-full items-center overflow-hidden px-4"
       >
         <div className="h-8 w-full animate-pulse rounded-full bg-neutral-200 dark:bg-neutral-800" />
       </div>
@@ -591,7 +607,7 @@ export default function QuickbarPage() {
       aria-label="Okkhor quick bar"
       style={{ opacity }}
       className={cn(
-        "relative flex h-[52px] w-full flex-nowrap items-center gap-1.5 overflow-hidden rounded-xl px-2",
+        "relative flex h-[52px] w-full flex-nowrap items-center gap-1 overflow-hidden rounded-xl px-2",
         "border border-neutral-300 bg-white text-neutral-800",
         "shadow-lg shadow-black/10",
         "dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100 dark:shadow-black/40",
@@ -679,13 +695,7 @@ export default function QuickbarPage() {
       >
         <ChevronRight aria-hidden="true" />
       </IconButton>
-      <Chip
-        icon={
-          <span className="text-[11px] font-bold" aria-hidden="true">
-            {snapshot?.output_encoding === "bijoy" ? "বি" : "U"}
-          </span>
-        }
-        label={snapshot?.output_encoding === "bijoy" ? "Bijoy" : "Unicode"}
+      <IconButton
         title={
           snapshot?.output_encoding === "bijoy"
             ? "Switch output to Unicode"
@@ -693,7 +703,11 @@ export default function QuickbarPage() {
         }
         disabled={needsDaemon || cycleEncoding.isPending}
         onClick={() => void cycleEncoding.mutate()}
-      />
+      >
+        <span className="text-[11px] font-bold leading-none" aria-hidden="true">
+          {snapshot?.output_encoding === "bijoy" ? "বি" : "U"}
+        </span>
+      </IconButton>
       <IconButton
         title="On-screen keyboard"
         onClick={() => void api.quickbarOpenKeyboard().catch(() => undefined)}
