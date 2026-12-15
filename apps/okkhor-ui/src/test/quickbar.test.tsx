@@ -6,7 +6,7 @@ import type { QuickbarSnapshot } from "../lib/ipc";
 
 const invokeMock = vi.fn();
 const startResizeMock = vi.fn(() => Promise.resolve());
-const setSizeMock = vi.fn(() => Promise.resolve());
+const setSizeMock = vi.fn((_size: unknown) => Promise.resolve());
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
