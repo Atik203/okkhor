@@ -275,6 +275,15 @@ function AiRewriteCard({
 
   const canRun =
     !readOnly && aiOn && keyPresent && source.trim().length > 0 && phase !== "working";
+  const aiBlocker = readOnly
+    ? "AI is unavailable while the engine is not running."
+    : !keyPresent
+      ? 'Set the provider key first: setx OKKHOR_OPENAI_API_KEY "your-key", then restart Okkhor.'
+      : !aiOn
+        ? "Turn on “Enable AI text actions” above and Save."
+        : source.trim().length === 0
+          ? "Paste text to rewrite first."
+          : null;
   const togglePending = status !== undefined && enabledOnSave !== status.enabled;
 
   return (
@@ -353,6 +362,11 @@ function AiRewriteCard({
             <Wand2 className="size-4" aria-hidden="true" />
             Try a rewrite
           </Button>
+          {!canRun && phase !== "working" && aiBlocker ? (
+            <span className="text-xs text-neutral-500 dark:text-neutral-400">
+              {aiBlocker}
+            </span>
+          ) : null}
           {phase === "working" && (
             <>
               <span
@@ -509,7 +523,16 @@ export default function SettingsPage({ readOnly }: { readOnly: boolean }) {
     );
   }
 
-  const layouts = layoutsQuery.data?.map((item) => item.code) ?? [...KNOWN_LAYOUTS];
+  const layoutOptions = (
+    layoutsQuery.data?.map((item) => ({ code: item.code, name: item.name })) ??
+    KNOWN_LAYOUTS.map((code) => ({ code, name: code }))
+  ).slice();
+  const savedLayout = settingsQuery.data?.layout;
+  if (savedLayout && !layoutOptions.some((option) => option.code === savedLayout)) {
+    // A legacy saved value (e.g. "phonetic") must stay selectable, labelled
+    // so it does not silently vanish from the list.
+    layoutOptions.push({ code: savedLayout, name: `${savedLayout} (saved)` });
+  }
 
   const onSubmit = (values: SettingsForm) => {
     const original = toForm(settingsQuery.data);
@@ -563,9 +586,9 @@ export default function SettingsPage({ readOnly }: { readOnly: boolean }) {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {layouts.map((code) => (
-                      <SelectItem key={code} value={code}>
-                        {code}
+                    {layoutOptions.map((option) => (
+                      <SelectItem key={option.code} value={option.code}>
+                        {option.name}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -794,12 +817,30 @@ export default function SettingsPage({ readOnly }: { readOnly: boolean }) {
         <CardContent className="grid gap-4 sm:grid-cols-2">
           <Field>
             <Label htmlFor="toggle_hotkey">Toggle Bangla/English</Label>
-            <Input id="toggle_hotkey" disabled={readOnly} {...register("toggle_hotkey")} />
+            <Input
+              id="toggle_hotkey"
+              disabled={readOnly}
+              placeholder="F9"
+              {...register("toggle_hotkey")}
+            />
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              One key (F9), or a chord like Ctrl+Space — modifiers joined with
+              +, no spaces.
+            </p>
             <FieldError message={errors.toggle_hotkey?.message} />
           </Field>
           <Field>
             <Label htmlFor="pause_hotkey">Pause capture</Label>
-            <Input id="pause_hotkey" disabled={readOnly} {...register("pause_hotkey")} />
+            <Input
+              id="pause_hotkey"
+              disabled={readOnly}
+              placeholder="Ctrl+Alt+Shift+P"
+              {...register("pause_hotkey")}
+            />
+            <p className="text-xs text-neutral-500 dark:text-neutral-400">
+              A chord such as Ctrl+Alt+Shift+P — modifiers joined with +, no
+              spaces.
+            </p>
             <FieldError message={errors.pause_hotkey?.message} />
           </Field>
           <Field className="sm:col-span-2">

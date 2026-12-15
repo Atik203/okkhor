@@ -1,6 +1,6 @@
 {
   "productName": "Okkhor",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "identifier": "app.okkhor.ui",
   "build": {
     "frontendDist": "../dist",
@@ -23,9 +23,9 @@
       {
         "label": "quickbar",
         "title": "Okkhor Quick Bar",
-        "width": 340,
+        "width": 480,
         "height": 52,
-        "minWidth": 300,
+        "minWidth": 400,
         "maxWidth": 560,
         "minHeight": 44,
         "maxHeight": 52,
@@ -43,7 +43,7 @@
         "title": "Add word",
         "width": 340,
         "height": 132,
-        "minWidth": 300,
+        "minWidth": 400,
         "maxWidth": 560,
         "minHeight": 60,
         "maxHeight": 132,

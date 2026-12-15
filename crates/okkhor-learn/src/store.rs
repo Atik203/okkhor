@@ -322,14 +322,20 @@ impl Smriti {
             LearningEvent::SuggestionAccepted {
                 word,
                 language,
-                previous_word,
-                timestamp_ms,
+                previous_word: _,
+                timestamp_ms: _,
                 rank,
                 auto_top,
             } => {
+                // Counters only. The commit that follows this event in the
+                // same queue (TransliterationCommitted for Bangla rows, a
+                // WordCommitted for ghost accepts) is the single recorder of
+                // word/bigram/pair counts — recording here too double-counted
+                // every popup-visible Bangla commit.
                 if let Some(key) = WordKey::new(language, &word) {
                     let stat = inner.words.entry(key).or_default();
                     stat.shown = stat.shown.saturating_add(1);
+                    stat.accepted = stat.accepted.saturating_add(1);
                 }
                 // Picking a row below the first is evidence that the auto-first
                 // was wrong for this context. It counts as one correction for
@@ -343,33 +349,21 @@ impl Smriti {
                     let stat = inner.words.entry(key).or_default();
                     stat.corrections = stat.corrections.saturating_add(1);
                 }
-                record_word(
-                    &mut inner,
-                    language,
-                    &word,
-                    previous_word.as_deref(),
-                    timestamp_ms,
-                    CommitSource::AcceptedSuggestion,
-                );
             }
             LearningEvent::Correction {
                 from,
-                to,
+                to: _,
                 language,
-                timestamp_ms,
+                timestamp_ms: _,
             } => {
+                // Demotion only. The commit event that follows records the
+                // replacement word (with its real context); recording it here
+                // with no predecessor double-counted it and reset the
+                // trigram chain.
                 if let Some(key) = WordKey::new(language, &from) {
                     let stat = inner.words.entry(key).or_default();
                     stat.corrections = stat.corrections.saturating_add(1);
                 }
-                record_word(
-                    &mut inner,
-                    language,
-                    &to,
-                    None,
-                    timestamp_ms,
-                    CommitSource::Correction,
-                );
             }
             LearningEvent::TransliterationCommitted {
                 roman_input,
@@ -655,6 +649,57 @@ impl Smriti {
                     .map_or(0, |stat| stat.count)
             });
         bigram.saturating_add(trigram.saturating_mul(2))
+    }
+
+    /// Batched [`pattern_count`](Self::pattern_count) for many candidate
+    /// words under one read lock (the ghost path scores up to 50 per commit).
+    pub fn pattern_counts(
+        &self,
+        language: Language,
+        previous: &str,
+        previous_previous: Option<&str>,
+        words: &[&str],
+    ) -> Vec<u64> {
+        let inner = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous_text = WordKey::new(language, previous).map(|key| key.text);
+        let before_text = previous_previous
+            .and_then(|before| WordKey::new(language, before))
+            .map(|key| key.text);
+        words
+            .iter()
+            .map(|word| {
+                let Some(previous_text) = previous_text.as_ref() else {
+                    return 0;
+                };
+                let Some(word_key) = WordKey::new(language, word) else {
+                    return 0;
+                };
+                let bigram = inner
+                    .bigrams
+                    .get(&BigramKey {
+                        language,
+                        first: previous_text.clone(),
+                        second: word_key.text.clone(),
+                    })
+                    .map_or(0, |stat| stat.count);
+                let trigram = match (&before_text, previous_text) {
+                    (Some(before), previous) => inner
+                        .trigrams
+                        .get(&TrigramKey {
+                            language,
+                            first: before.clone(),
+                            second: previous.clone(),
+                            third: word_key.text.clone(),
+                        })
+                        .map_or(0, |stat| stat.count),
+                    _ => 0,
+                };
+                bigram.saturating_add(trigram.saturating_mul(2))
+            })
+            .collect()
     }
 
     /// Most frequent words that followed the two-word context
@@ -1089,6 +1134,9 @@ mod tests {
                 language: Language::Bangla,
                 timestamp_ms: 2_000,
             });
+            // The daemon's following commit event is what records the
+            // replacement word itself.
+            commit(&smriti, "ভালো", 2_000);
         }
 
         let ranked = smriti.rank(
@@ -1212,6 +1260,41 @@ mod tests {
     fn score_pool_empty_pool_is_empty() {
         let smriti = Smriti::new();
         assert!(smriti.score_pool(&request(2_000), &[]).is_empty());
+    }
+
+    #[test]
+    fn accepted_plus_transliteration_counts_once() {
+        // The daemon emits SuggestionAccepted then TransliterationCommitted
+        // for one popup commit; the word/bigram must count exactly once.
+        let smriti = Smriti::new();
+        smriti.observe(LearningEvent::SuggestionShown {
+            word: "ভালো".to_owned(),
+            language: Language::Bangla,
+            timestamp_ms: 1_000,
+        });
+        smriti.observe(LearningEvent::SuggestionAccepted {
+            word: "ভালো".to_owned(),
+            language: Language::Bangla,
+            previous_word: Some("আমি".to_owned()),
+            timestamp_ms: 1_000,
+            rank: 0,
+            auto_top: None,
+        });
+        smriti.observe(LearningEvent::TransliterationCommitted {
+            roman_input: "bhalo".to_owned(),
+            output: "ভালো".to_owned(),
+            language: Language::Bangla,
+            previous_word: Some("আমি".to_owned()),
+            timestamp_ms: 1_000,
+        });
+        let stat = smriti.word_stat(Language::Bangla, "ভালো").expect("stat");
+        assert_eq!(stat.count, 1);
+        assert_eq!(stat.accepted, 1);
+        assert_eq!(stat.shown, 2);
+        let bigram = smriti
+            .bigram_stat(Language::Bangla, "আমি", "ভালো")
+            .expect("bigram");
+        assert_eq!(bigram.count, 1);
     }
 
     #[test]

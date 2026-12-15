@@ -3,6 +3,59 @@
 All notable changes to Okkhor are recorded here. The project follows Semantic
 Versioning once it reaches 1.0.
 
+## [1.0.3] - 2026-12-10
+
+### Added
+
+- **Quick bar gets its missing controls**: Unicode/Bijoy cycle chip,
+  on-screen keyboard button, and hide-to-tray button — all already wired
+  end-to-end. Default width widened (with a one-time migration for narrow
+  saved widths) so nothing clips.
+- **Settings polish**: layout dropdown shows friendly names (saved legacy
+  layouts stay selectable, labelled "(saved)"); hotkey fields show format
+  hints; the AI card names the exact blocker (missing key / AI off / empty
+  text) instead of a silently disabled button; Status "Getting started" is
+  now an accurate gesture cheat-sheet. About page privacy text now matches
+  reality (manual update check + opt-in AI are the only network uses).
+
+### Fixed
+
+- **Password fields are gated in Bangla mode too.** When the caret sample
+  identifies a password field, Bangla composition effects (popup, preedit)
+  are suppressed and nothing is learned from the field — matching the
+  existing English gate. The synchronous UIA caret fallback on the daemon
+  loop was removed (it could stall key draining).
+- **English ghost could invisibly own Tab/Up/Down.** The window was hidden
+  in the same poll that showed it, the hook flag stayed set, and English
+  ghosts never expired. Ghost ownership is now coherent: English ghosts
+  expire like Bangla ones, toast expiry/pause/mode switches retire
+  ghost+English state, and recent-word history no longer leaks across
+  languages.
+- **Learning integrity:** a popup-visible Bangla commit no longer counts
+  twice (SuggestionAccepted is counters-only; the following commit event is
+  the single recorder, and corrections no longer reset trigram context).
+  Failed injections (inline finalize, ghost/Tablet accepts, arrow previews
+  with rollback) no longer teach phantom accepts. English completions emit
+  shown events, punctuation-finalized English words are learned, and
+  pending corrections expire.
+- **Persistence:** learning snapshots are pruned to configured caps before
+  saving, save failures are logged, and the learn thread is joined at
+  shutdown so the final save cannot race process exit.
+- **Observability:** hook queue drops (keys/clicks) are counted in the hook
+  and logged on their rising edge instead of vanishing silently.
+- The daemon loop no longer calls status() (settings clone + word-store
+  lock) every poll — layout is re-read only when a settings apply bumps the
+  sequence. Ghost scoring batches personal-pattern lookups under one lock,
+  degenerate model logits return no hint, and a failed model-load thread
+  spawn no longer disables that language for the process lifetime.
+
+### Changed
+
+- **Release assets simplified:** exactly two downloads per release — the
+  all-in-one installer and the all-in-one portable zip (models included).
+  The separate app-only variants are gone; the updater falls back to the
+  full assets automatically.
+
 ## [1.0.2] - 2026-12-10
 
 ### Fixed

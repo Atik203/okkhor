@@ -4,7 +4,7 @@
 //! surface small and document every block.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -51,6 +51,21 @@ static HOOK_TX: OnceLock<SyncSender<KeyEvent>> = OnceLock::new();
 /// user clicked somewhere else and to retire popup/ghost state immediately
 /// instead of leaving a card floating over the new target.
 static MOUSE_TX: OnceLock<SyncSender<(i32, i32)>> = OnceLock::new();
+
+/// Events dropped because a bounded hook queue was full. The swallow
+/// decision is made in the callback regardless, so a dropped event can mean
+/// a swallowed key never reached the consumer — counted here and surfaced by
+/// the daemon loop instead of failing silently.
+static DROPPED_KEYS: AtomicU64 = AtomicU64::new(0);
+static DROPPED_CLICKS: AtomicU64 = AtomicU64::new(0);
+
+pub fn dropped_keys() -> u64 {
+    DROPPED_KEYS.load(Ordering::Relaxed)
+}
+
+pub fn dropped_clicks() -> u64 {
+    DROPPED_CLICKS.load(Ordering::Relaxed)
+}
 
 /// Whether the hook forwards events to the consumer. Pass-through is always
 /// preserved; disabling capture only stops enqueueing.
@@ -379,8 +394,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             // intent and must not retire a composition.
             if data.flags & 0x01 == 0
                 && let Some(queue) = MOUSE_TX.get()
+                && queue.try_send((data.pt.x, data.pt.y)).is_err()
             {
-                let _ = queue.try_send((data.pt.x, data.pt.y));
+                DROPPED_CLICKS.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -411,13 +427,16 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             // (matrix-tested in `input.rs`): our own SendInput erase/inject
             // carries LLKHF_INJECTED and is never re-captured.
             if crate::input::should_enqueue(capture, data.flags.0) {
-                let _ = queue.try_send(KeyEvent {
+                let enqueued = queue.try_send(KeyEvent {
                     virtual_key,
                     scan_code: data.scanCode as u16,
                     phase,
                     timestamp_ms: u64::from(data.time),
                     chord: ctrl_or_alt_pressed(),
                 });
+                if enqueued.is_err() {
+                    DROPPED_KEYS.fetch_add(1, Ordering::Relaxed);
+                }
             }
             // Commit keys (Space/Enter/digits/arrows) must not reach the
             // target while composing: the app already holds the roman letters,

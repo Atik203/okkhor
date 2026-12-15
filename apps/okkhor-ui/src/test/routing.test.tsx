@@ -59,7 +59,7 @@ describe("route guard", () => {
     await waitFor(() => {
       expect(screen.getByText("About Okkhor")).toBeInTheDocument();
     });
-    expect(screen.getByText(/no remote requests/i)).toBeInTheDocument();
+    expect(screen.getByText(/manual update check/i)).toBeInTheDocument();
   });
 
   test("placeholder routes render their pages, not the status fallback", async () => {

@@ -80,10 +80,11 @@ export default function AboutPage() {
         </CardHeader>
         <CardContent className="grid gap-2 text-sm text-neutral-600 dark:text-neutral-300">
           <p>
-            Typing stays on this machine. Learning is local-only and encrypted
-            at rest. Nothing is sent to the network — this UI makes no remote
-            requests, loads no remote fonts or assets, and collects no
-            telemetry.
+            Typing and learning stay on this machine; learning is encrypted at
+            rest and never uploaded. The only network use is the manual update
+            check on the Status page and the opt-in AI rewrite you start
+            yourself here — nothing runs automatically, no remote fonts or
+            assets are loaded, and no telemetry is collected.
           </p>
         </CardContent>
       </Card>

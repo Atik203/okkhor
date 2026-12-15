@@ -8,6 +8,8 @@ import {
 } from "@tauri-apps/api/window";
 import {
   ChevronRight,
+  EyeOff,
+  Keyboard as KeyboardIcon,
   Languages,
   Pause,
   Play,
@@ -34,9 +36,9 @@ import { cn } from "../lib/utils";
  */
 
 const WIDTH_KEY = "okkhor.quickbar.width";
-const MIN_WIDTH = 300;
+const MIN_WIDTH = 400;
 const MAX_WIDTH = 560;
-const DEFAULT_WIDTH = 340;
+const DEFAULT_WIDTH = 480;
 const BAR_HEIGHT = 52;
 function useSnapshot() {
   const query = useQuery({
@@ -370,6 +372,11 @@ export default function QuickbarPage() {
       const value = Number(raw);
       if (raw && Number.isFinite(value)) {
         stored = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(value)));
+        // The bar gained encoding/keyboard/hide controls in 1.0.3: widen
+        // narrower saved widths once instead of clipping them.
+        if (stored < 440) {
+          stored = DEFAULT_WIDTH;
+        }
       }
     } catch {
       // Storage disabled: the default width still applies.
@@ -481,6 +488,11 @@ export default function QuickbarPage() {
   });
   const expand = useMutation({
     mutationFn: () => api.quickbarExpand(),
+    onSuccess: applySnapshot,
+    onError: fail,
+  });
+  const cycleEncoding = useMutation({
+    mutationFn: () => api.quickbarCycleEncoding(),
     onSuccess: applySnapshot,
     onError: fail,
   });
@@ -666,6 +678,33 @@ export default function QuickbarPage() {
         onClick={() => void collapse.mutate()}
       >
         <ChevronRight aria-hidden="true" />
+      </IconButton>
+      <Chip
+        icon={
+          <span className="text-[11px] font-bold" aria-hidden="true">
+            {snapshot?.output_encoding === "bijoy" ? "বি" : "U"}
+          </span>
+        }
+        label={snapshot?.output_encoding === "bijoy" ? "Bijoy" : "Unicode"}
+        title={
+          snapshot?.output_encoding === "bijoy"
+            ? "Switch output to Unicode"
+            : "Switch output to Bijoy"
+        }
+        disabled={needsDaemon || cycleEncoding.isPending}
+        onClick={() => void cycleEncoding.mutate()}
+      />
+      <IconButton
+        title="On-screen keyboard"
+        onClick={() => void api.quickbarOpenKeyboard().catch(() => undefined)}
+      >
+        <KeyboardIcon aria-hidden="true" />
+      </IconButton>
+      <IconButton
+        title="Hide quick bar"
+        onClick={() => void api.quickbarHide().catch(() => undefined)}
+      >
+        <EyeOff aria-hidden="true" />
       </IconButton>
       <IconButton
         title="Open settings"

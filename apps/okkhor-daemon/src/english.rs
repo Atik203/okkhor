@@ -29,6 +29,9 @@ pub struct EnglishSession {
     /// Characters currently previewed in the document by an arrow selection.
     /// Zero means the document still holds the typed token.
     preview_len: usize,
+    /// `(token, preview_len)` before the latest preview, for rollback when
+    /// injecting the preview fails (the document still holds the old text).
+    preview_undo: Option<(String, usize)>,
 }
 
 impl EnglishSession {
@@ -43,6 +46,7 @@ impl EnglishSession {
         self.selected = 0;
         self.window = 0;
         self.preview_len = 0;
+        self.preview_undo = None;
     }
 
     /// Hide the list but keep the token so typing can re-open it.
@@ -141,6 +145,7 @@ impl EnglishSession {
             return None;
         }
         let len = self.suggestions.len() as i32;
+        self.preview_undo = Some((self.token.clone(), self.preview_len));
         self.selected = (self.selected as i32 + delta).rem_euclid(len) as usize;
         let text = self.suggestions[self.selected].clone();
         let erase_chars = if self.preview_len == 0 {
@@ -151,6 +156,16 @@ impl EnglishSession {
         self.preview_len = text.chars().count();
         self.token = text.clone();
         Some(EnglishCommit { erase_chars, text })
+    }
+
+    /// Restore the token/preview state from before the last preview. Used
+    /// when injecting a preview failed, so erase counts keep describing the
+    /// text actually in the document.
+    pub fn rollback_preview(&mut self) {
+        if let Some((token, preview_len)) = self.preview_undo.take() {
+            self.token = token;
+            self.preview_len = preview_len;
+        }
     }
 
     /// Accept the highlighted row and return the erase+inject operation.
@@ -178,6 +193,7 @@ impl EnglishSession {
     }
 
     fn refresh(&mut self, limit: usize, suggest: impl Fn(&str, usize) -> Vec<String>) {
+        self.preview_undo = None;
         self.selected = 0;
         if self.token.len() < MIN_TOKEN_LEN {
             self.suggestions.clear();
@@ -314,6 +330,21 @@ mod tests {
 
         session.reset();
         assert_eq!(session.rejected(), None);
+    }
+
+    #[test]
+    fn failed_preview_rolls_back_to_the_typed_token() {
+        let mut session = EnglishSession::new();
+        for letter in *b"hel" {
+            session.push_letter(letter, 8, 1, fake(&["hello", "help"]));
+        }
+        let preview = session.preview_selection(1).expect("preview");
+        assert_eq!(preview.text, "help");
+        session.rollback_preview();
+        assert_eq!(session.token(), "hel");
+        // A fresh preview after rollback works from the typed token again.
+        let again = session.preview_selection(1).expect("preview again");
+        assert_eq!(again.erase_chars, 3);
     }
 
     #[test]

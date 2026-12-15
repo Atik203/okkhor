@@ -238,6 +238,11 @@ impl NextWordModel {
         }
         let mut logits = self.logits(context);
         let max = max_of(&logits);
+        // A degenerate/corrupt container must never produce a hint: NaN
+        // compares false against every confidence gate.
+        if !max.is_finite() {
+            return Vec::new();
+        }
         // One exponential pass: transform in place, keep the normalizer, and
         // normalize only the winners. A second exp pass and a per-entry division
         // cost more than the projection on a 200k vocabulary.

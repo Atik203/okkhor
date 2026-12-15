@@ -39,6 +39,9 @@ pub const VK_RIGHT: u16 = 0x27;
 pub const VK_DOWN: u16 = 0x28;
 /// `.` on the main row (Unicode Bangla maps it to the danda `।`).
 pub const VK_OEM_PERIOD: u16 = 0xBE;
+/// OEM comma (,) and semicolon (;) virtual keys: English token finalizers.
+pub const VK_OEM_COMMA: u16 = 0xBC;
+pub const VK_OEM_1: u16 = 0xBA;
 
 /// A committed composition: what the daemon must erase and inject.
 #[derive(Debug, Clone, PartialEq, Eq)]

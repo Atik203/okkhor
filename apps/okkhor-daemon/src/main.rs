@@ -780,6 +780,16 @@ fn injectable_text(text: &str) -> bool {
 /// on a password sample or a field change. Flicker is avoided not by showing a
 /// stale card, but by only *requesting* a new caret sample when a token starts
 /// or the foreground changes — continuous typing keeps the last sample fresh.
+/// Whether the newest caret sample identifies a password field. When the
+/// platform cannot identify the field (no sample), this is false: typing and
+/// learning proceed, since nothing has been identified as sensitive.
+#[cfg(windows)]
+fn caret_is_password(caret: Option<&okkhor_win::CaretTracker>) -> bool {
+    caret
+        .and_then(|tracker| tracker.latest())
+        .is_some_and(|sample| sample.password)
+}
+
 #[cfg(windows)]
 /// Whether a physical click point falls outside the popup card. A hidden
 /// popup has no rect, so every click is outside.
@@ -854,14 +864,15 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
     use okkhor_win::{
         CaretAnchor, CaretTracker, InjectError, KeyPhase, KeyboardHook, ModeHotkey, PauseHotkey,
         SingleInstance, SingleInstanceError, SuggestionPopup, TrayEvent, TrayIcon, TrayMode,
-        WindowsKeyboardHook, caret_anchor, ctrl_or_alt_pressed, foreground_window_id,
-        foreground_window_pid, inject_commit, place_popup, send_tab,
+        WindowsKeyboardHook, ctrl_or_alt_pressed, foreground_window_id, foreground_window_pid,
+        inject_commit, place_popup, send_tab,
     };
 
     use crate::input_session::{
         BackspaceOutcome, Commit, DefaultEngine, InputSession, VK_BACK, VK_DOWN, VK_ESCAPE,
-        VK_LEFT, VK_OEM_PERIOD, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP, cased_letter,
-        default_engine, digit_char, is_modifier_key, vk_to_digit_index, vk_to_letter,
+        VK_LEFT, VK_OEM_1, VK_OEM_COMMA, VK_OEM_PERIOD, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
+        VK_UP, cased_letter, default_engine, digit_char, is_modifier_key, vk_to_digit_index,
+        vk_to_letter,
     };
 
     /// Allowlisted log kind for a mode toggle (no text, no codes).
@@ -922,16 +933,15 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         }
     }
 
-    /// Use the tracker's newest sample, or fall back to the synchronous probe
-    /// only when the tracker has not published a sample yet.
+    /// Use the tracker's newest sample only. The older synchronous UIA probe
+    /// fallback ran on the daemon loop when no sample existed yet and could
+    /// stall key draining for a full tree walk; the loop re-shows the card
+    /// as soon as the tracker publishes instead.
     fn caret_for_popup(caret: Option<&CaretTracker>, generation: &mut u64) -> Option<CaretAnchor> {
-        if let Some(tracker) = caret {
-            if let Some(sample) = tracker.latest() {
-                *generation = (*generation).max(sample.generation);
-                return Some(sample.anchor);
-            }
-        }
-        caret_anchor()
+        let tracker = caret?;
+        let sample = tracker.latest()?;
+        *generation = (*generation).max(sample.generation);
+        Some(sample.anchor)
     }
 
     /// Move an already-visible popup to a newer caret without re-showing it.
@@ -1149,11 +1159,22 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         if newline {
             text.push('\n');
         }
+        let mut delivered = true;
         if !text.is_empty() {
-            let _ = okkhor_win::inject_commit(units, &text, false);
+            if let Err(error) = okkhor_win::inject_commit(units, &text, false) {
+                ctx.logger
+                    .error(logging::Scope::Daemon, "inject_commit", inject_code(&error));
+                delivered = false;
+            }
         } else if committed.is_none() && send_tab {
             // Nothing to accept: preserve the Tab the hook swallowed.
             let _ = okkhor_win::send_tab();
+        }
+        if !delivered {
+            // The document never received the word: learning it as an
+            // accepted suggestion would teach a phantom.
+            ctx.shown_words.clear();
+            return;
         }
         let Some(commit) = committed else {
             return;
@@ -1172,7 +1193,7 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         {
             state.remember_commit(&roman, &unicode_text);
         }
-        if !ctx.learning_enabled || !has_bengali(&unicode_text) {
+        if !ctx.learning_enabled || !has_bengali(&unicode_text) || caret_is_password(ctx.caret) {
             ctx.shown_words.clear();
             return;
         }
@@ -1385,6 +1406,16 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         let word = ghost.words[ghost.selected].clone();
         if window.show_ghost(&word, &anchor).is_ok() {
             ghost.visible = true;
+            if ctx.learning_enabled {
+                let event = LearningEvent::SuggestionShown {
+                    word,
+                    language: Language::Bangla,
+                    timestamp_ms: now_ms(),
+                };
+                if ctx.learn_tx.try_send(event).is_err() {
+                    ctx.learn_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -1404,18 +1435,24 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             return;
         };
         let text = format!("{word} ");
-        if let Err(error) = okkhor_win::inject_commit(0, &text, false) {
-            ctx.logger
-                .error(logging::Scope::Daemon, "ghost_inject", inject_code(&error));
-        }
+        let delivered = match okkhor_win::inject_commit(0, &text, false) {
+            Ok(()) => true,
+            Err(error) => {
+                ctx.logger
+                    .error(logging::Scope::Daemon, "ghost_inject", inject_code(&error));
+                false
+            }
+        };
         // A ghost accept is a real commit: teach the pattern exactly like a
         // picked row (rank records a skipped auto-first), and join the same
-        // recent-word history the next ghost is predicted from.
-        if ctx.learning_enabled {
-            let event = LearningEvent::SuggestionAccepted {
+        // recent-word history the next ghost is predicted from. Only when
+        // the word actually reached the document.
+        if delivered && ctx.learning_enabled {
+            let previous_word = ctx.session.previous_word().map(str::to_owned);
+            let accepted = LearningEvent::SuggestionAccepted {
                 word: word.clone(),
                 language: Language::Bangla,
-                previous_word: ctx.session.previous_word().map(str::to_owned),
+                previous_word: previous_word.clone(),
                 timestamp_ms: now_ms(),
                 rank: ghost.selected,
                 auto_top: if ghost.selected > 0 {
@@ -1424,11 +1461,25 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                     None
                 },
             };
-            if ctx.learn_tx.try_send(event).is_err() {
+            if ctx.learn_tx.try_send(accepted).is_err() {
+                ctx.learn_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            // SuggestionAccepted is counters-only; the word/bigram recording
+            // for a ghost accept rides on this WordCommitted.
+            let committed = LearningEvent::WordCommitted {
+                word: word.clone(),
+                language: Language::Bangla,
+                previous_word,
+                timestamp_ms: now_ms(),
+                source: okkhor_learn::CommitSource::AcceptedSuggestion,
+            };
+            if ctx.learn_tx.try_send(committed).is_err() {
                 ctx.learn_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
-        ctx.recent.push(&word);
+        if delivered {
+            ctx.recent.push(&word);
+        }
         ghost.hide();
         hide_popup(ctx.popup, ctx.state);
     }
@@ -1540,7 +1591,7 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             }
         }
         hide_popup(ctx.popup, ctx.state);
-        if !ctx.learning_enabled {
+        if !ctx.learning_enabled || caret_is_password(ctx.caret) {
             ctx.shown_words.clear();
             return true;
         }
@@ -1644,6 +1695,24 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             // A shortcut also retires a visible ghost: Ctrl+Tab/Ctrl+Up and
             // friends belong to the application, and a hint floating over the
             // document while the user is saving would only block the view.
+            if ghost.visible {
+                ghost.hide();
+                hide_popup(ctx.popup, ctx.state);
+            }
+            if ctx.session.is_composing() {
+                cancel_composition(ctx);
+            }
+            return;
+        }
+        // Identified password field: Bangla composition effects (popup,
+        // preedit) and learning stay off, exactly like English. Keys pass
+        // through untouched (the hook only swallows while composing, and a
+        // composition never starts here). Request a fresh sample so leaving
+        // the field unblocks on the next keypress.
+        if caret_is_password(ctx.caret) {
+            if let Some(tracker) = ctx.caret {
+                let _ = tracker.request();
+            }
             if ghost.visible {
                 ghost.hide();
                 hide_popup(ctx.popup, ctx.state);
@@ -2255,7 +2324,7 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
     let (learn_tx, learn_rx) = mpsc::sync_channel::<LearningEvent>(LEARN_QUEUE_CAP);
     let learn_dropped = Arc::new(AtomicU64::new(0));
     let learning_save_failures = Arc::new(AtomicU64::new(0));
-    {
+    let mut learn_handle = {
         let smriti = Arc::clone(&smriti);
         let learning_save_failures = Arc::clone(&learning_save_failures);
         let repository = learning_path.clone().map(|path| {
@@ -2264,7 +2333,7 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                 crate::words_store::DpapiProtector::learning(),
             )
         });
-        let spawned = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("okkhor-learn".to_owned())
             .spawn(move || {
                 let mut dirty = 0u32;
@@ -2274,6 +2343,10 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                     dirty += 1;
                     if dirty >= 64 || last_save.elapsed() >= Duration::from_secs(30) {
                         if let Some(repository) = &repository {
+                            // Prune to the configured caps before saving so
+                            // the snapshot stays inside the encrypted size
+                            // budget instead of failing silently forever.
+                            smriti.maintain();
                             if repository.save(&smriti.snapshot()).is_err() {
                                 learning_save_failures.fetch_add(1, Ordering::Relaxed);
                             }
@@ -2283,15 +2356,21 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                     }
                 }
                 if let Some(repository) = &repository {
+                    smriti.maintain();
                     if repository.save(&smriti.snapshot()).is_err() {
                         learning_save_failures.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-            });
-        if spawned.is_err() {
-            logger.error(logging::Scope::Daemon, "learn_thread", None);
+            }) {
+            Ok(handle) => Some(handle),
+            Err(_) => {
+                logger.error(logging::Scope::Daemon, "learn_thread", None);
+                None
+            }
         }
-    }
+    };
+    let mut last_save_failures_seen = 0u64;
+    let mut last_hook_drops_seen = 0u64;
 
     let mut popup = match SuggestionPopup::new() {
         Ok(window) => Some(window),
@@ -2360,6 +2439,8 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
     let mut fixed_composition = FixedComposition::default();
     let mut english = EnglishSession::new();
     let mut english_previous: Option<String> = None;
+    // English suggestions already counted as shown for the current token.
+    let mut english_shown: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut compose_window = foreground_window_id();
     let mut compose_pid = foreground_window_pid();
     let mut preedit_rendered = String::new();
@@ -2372,6 +2453,7 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
     let mut ghost_prev: Option<String> = None;
     let mut encoding = options.encoding;
     let mut mode = options.mode;
+    let mut last_seen_mode = mode;
     let mut learning_enabled = true;
     let mut last_words_revision = 0;
     if let Some(state) = ipc_state.as_deref() {
@@ -2385,6 +2467,7 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
     }
     let mut toast_until_ms: u64 = 0;
     let mut last_apply_seq: u64 = 0;
+    let mut last_layout_seq: u64 = 0;
     let mut last_store_failures: u64 = 0;
 
     fn tray_mode_of(mode: crate::InputMode) -> TrayMode {
@@ -2602,32 +2685,38 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             }
             // Layout changes apply live: no daemon restart required. Rebuild the
             // engine once on the IPC thread, never on the typing path.
-            let live_layout = state.status().layout;
-            if live_layout != layout_code {
-                layout_code = live_layout;
-                let (next, health) = LayoutEngine::from_settings(&layout_code, Arc::clone(&ranker));
-                if let Some(kind) = health {
-                    logger.error(logging::Scope::Engine, kind, None);
-                }
-                fixed_composition.clear();
-                session.reset();
-                preedit_rendered.clear();
-                preedit_caret_back = 0;
-                hide_popup(&mut popup, Some(state));
-                match next {
-                    LayoutEngine::Fixed(layout) => {
-                        fixed_layout = Some(layout);
-                        session = InputSession::new(default_engine(Arc::clone(&ranker)));
+            // status() clones settings and locks the word store; only read
+            // it when a settings apply actually bumped the sequence.
+            if state.apply_seq() != last_layout_seq {
+                last_layout_seq = state.apply_seq();
+                let live_layout = state.status().layout;
+                if live_layout != layout_code {
+                    layout_code = live_layout;
+                    let (next, health) =
+                        LayoutEngine::from_settings(&layout_code, Arc::clone(&ranker));
+                    if let Some(kind) = health {
+                        logger.error(logging::Scope::Engine, kind, None);
                     }
-                    LayoutEngine::Phonetic(engine) => {
-                        fixed_layout = None;
-                        session = InputSession::new(DefaultEngine::Suggest {
-                            engine,
-                            ranker: Arc::clone(&ranker),
-                        });
+                    fixed_composition.clear();
+                    session.reset();
+                    preedit_rendered.clear();
+                    preedit_caret_back = 0;
+                    hide_popup(&mut popup, Some(state));
+                    match next {
+                        LayoutEngine::Fixed(layout) => {
+                            fixed_layout = Some(layout);
+                            session = InputSession::new(default_engine(Arc::clone(&ranker)));
+                        }
+                        LayoutEngine::Phonetic(engine) => {
+                            fixed_layout = None;
+                            session = InputSession::new(DefaultEngine::Suggest {
+                                engine,
+                                ranker: Arc::clone(&ranker),
+                            });
+                        }
                     }
+                    println!("daemon: layout {}", layout_code);
                 }
-                println!("daemon: layout {}", layout_code);
             }
             learning_enabled = state.learning();
             if state.take_rebind_request() {
@@ -2652,22 +2741,53 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                 last_store_failures = failures;
                 logger.error(logging::Scope::Ipc, "store_persist", None);
             }
+            let save_failures = learning_save_failures.load(Ordering::Relaxed);
+            if save_failures != last_save_failures_seen {
+                last_save_failures_seen = save_failures;
+                logger.error(logging::Scope::Daemon, "learning_save", None);
+            }
+        }
+
+        // Surface hook queue drops on their rising edge (one allowlisted
+        // code; the count itself carries no text).
+        let hook_drops = okkhor_win::dropped_keys() + okkhor_win::dropped_clicks();
+        if hook_drops != last_hook_drops_seen {
+            last_hook_drops_seen = hook_drops;
+            logger.error(logging::Scope::Daemon, "hook_drops", None);
         }
 
         // Toast expiry: hide the mode toast after ~800 ms unless composition
         // has already replaced it. Never blocks; checked once per poll.
         if toast_until_ms != 0 && now_ms() >= toast_until_ms {
             toast_until_ms = 0;
-            if !session.is_composing() {
+            if !session.is_composing() && !ghost.visible {
                 hide_popup(&mut popup, ipc_state.as_deref());
             }
+        }
+
+        if mode != last_seen_mode {
+            // Any mode switch (F9, tray, IPC) retires the other language's
+            // popup/ghost state and its recent-word history: patterns must
+            // not leak across the language boundary.
+            last_seen_mode = mode;
+            ghost.hide();
+            ghost_until_ms = 0;
+            ghost_prev = None;
+            english.reset();
+            recent.clear();
         }
 
         if !hook.capture_enabled() {
             // Pause cancels silently: already-typed roman text stays, the
             // popup hides, and no key is swallowed (the hook passes through).
-            if session.is_composing() {
-                session.reset();
+            let had_card = session.is_composing() || ghost.visible || english.is_visible();
+            session.reset();
+            ghost.hide();
+            ghost_until_ms = 0;
+            ghost_prev = None;
+            english.reset();
+            recent.clear();
+            if had_card {
                 hide_popup(&mut popup, ipc_state.as_deref());
             }
             toast_until_ms = 0;
@@ -2720,28 +2840,29 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                 if english.is_visible() {
                     if let Some(commit) = english.accept_index(index) {
                         let text = commit.text.clone();
-                        if !apply_english_commit(commit, logger, &injection_lock)
-                            && okkhor_win::english_popup_visible()
-                        {
+                        let applied = apply_english_commit(commit, logger, &injection_lock);
+                        if !applied && okkhor_win::english_popup_visible() {
                             let _ = send_tab();
                         }
-                        emit_english_commit(
-                            &learn_tx,
-                            &learn_dropped,
-                            learning_enabled,
-                            &text,
-                            english_previous.take(),
-                        );
-                        recent.push(&text);
-                        ghost.words = nextword_model::candidates(
-                            models.get(Language::English),
-                            &smriti,
-                            Language::English,
-                            &recent,
-                            GHOST_CANDIDATES,
-                        );
-                        ghost.selected = 0;
-                        english_previous = Some(text);
+                        if applied {
+                            emit_english_commit(
+                                &learn_tx,
+                                &learn_dropped,
+                                learning_enabled,
+                                &text,
+                                english_previous.take(),
+                            );
+                            recent.push(&text);
+                            ghost.words = nextword_model::candidates(
+                                models.get(Language::English),
+                                &smriti,
+                                Language::English,
+                                &recent,
+                                GHOST_CANDIDATES,
+                            );
+                            ghost.selected = 0;
+                            english_previous = Some(text);
+                        }
                     }
                 }
             }
@@ -2785,18 +2906,21 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                     match event.virtual_key {
                         VK_TAB => {
                             if let Some(word) = ghost.words.get(ghost.selected).cloned() {
-                                let _ = okkhor_win::inject_commit(0, &format!("{word} "), false);
                                 // Teach like any other accepted completion and
-                                // continue the recent-word history.
-                                emit_english_commit(
-                                    &learn_tx,
-                                    &learn_dropped,
-                                    learning_enabled,
-                                    &word,
-                                    english_previous.clone(),
-                                );
-                                recent.push(&word);
-                                english_previous = Some(word);
+                                // continue the recent-word history — only when
+                                // the word actually reached the document.
+                                if okkhor_win::inject_commit(0, &format!("{word} "), false).is_ok()
+                                {
+                                    emit_english_commit(
+                                        &learn_tx,
+                                        &learn_dropped,
+                                        learning_enabled,
+                                        &word,
+                                        english_previous.clone(),
+                                    );
+                                    recent.push(&word);
+                                    english_previous = Some(word);
+                                }
                             }
                             ghost.hide();
                             hide_popup(&mut popup, ipc_state.as_deref());
@@ -2841,28 +2965,29 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                             }
                         } else if let Some(commit) = english.accept() {
                             let text = commit.text.clone();
-                            if !apply_english_commit(commit, logger, &injection_lock)
-                                && okkhor_win::english_popup_visible()
-                            {
+                            let applied = apply_english_commit(commit, logger, &injection_lock);
+                            if !applied && okkhor_win::english_popup_visible() {
                                 let _ = send_tab();
                             }
-                            emit_english_commit(
-                                &learn_tx,
-                                &learn_dropped,
-                                learning_enabled,
-                                &text,
-                                english_previous.take(),
-                            );
-                            recent.push(&text);
-                            ghost.words = nextword_model::candidates(
-                                models.get(Language::English),
-                                &smriti,
-                                Language::English,
-                                &recent,
-                                GHOST_CANDIDATES,
-                            );
-                            ghost.selected = 0;
-                            english_previous = Some(text);
+                            if applied {
+                                emit_english_commit(
+                                    &learn_tx,
+                                    &learn_dropped,
+                                    learning_enabled,
+                                    &text,
+                                    english_previous.take(),
+                                );
+                                recent.push(&text);
+                                ghost.words = nextword_model::candidates(
+                                    models.get(Language::English),
+                                    &smriti,
+                                    Language::English,
+                                    &recent,
+                                    GHOST_CANDIDATES,
+                                );
+                                ghost.selected = 0;
+                                english_previous = Some(text);
+                            }
                         } else if okkhor_win::english_popup_visible() {
                             let _ = send_tab();
                         }
@@ -2871,8 +2996,12 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                         // Preview the highlighted row in the document right
                         // away; Tab still accepts, but is no longer required.
                         let delta = if event.virtual_key == VK_UP { -1 } else { 1 };
-                        if let Some(commit) = english.preview_selection(delta) {
-                            let _ = apply_english_commit(commit, logger, &injection_lock);
+                        if let Some(commit) = english.preview_selection(delta)
+                            && !apply_english_commit(commit, logger, &injection_lock)
+                        {
+                            // The document still holds the pre-preview text:
+                            // restore the session to match it.
+                            english.rollback_preview();
                         }
                     }
                     VK_ESCAPE => english.dismiss(),
@@ -2896,7 +3025,11 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                             // typed word itself is the commit to learn from —
                             // plain English typing (the common case) must
                             // feed Smriti exactly like a Tab completion does.
-                            if matches!(other, VK_SPACE | VK_RETURN) && !english.token().is_empty()
+                            if matches!(
+                                other,
+                                VK_SPACE | VK_RETURN | VK_OEM_PERIOD | VK_OEM_COMMA | VK_OEM_1
+                            ) && !english.token().is_empty()
+                                && !caret_is_password(caret_tracker.as_ref())
                             {
                                 let typed = english.token().to_owned();
                                 if let Some((offered, rejected_typed)) = english.rejected()
@@ -2911,15 +3044,16 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                                     if learn_tx.try_send(event).is_err() {
                                         learn_dropped.fetch_add(1, Ordering::Relaxed);
                                     }
-                                } else {
-                                    emit_english_commit(
-                                        &learn_tx,
-                                        &learn_dropped,
-                                        learning_enabled,
-                                        &typed,
-                                        english_previous.take(),
-                                    );
                                 }
+                                // Correction is demotion-only; the typed word
+                                // itself is recorded by its own commit event.
+                                emit_english_commit(
+                                    &learn_tx,
+                                    &learn_dropped,
+                                    learning_enabled,
+                                    &typed,
+                                    english_previous.take(),
+                                );
                                 recent.push(&typed);
                                 english_previous = Some(typed);
                             }
@@ -2927,6 +3061,25 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
+            }
+
+            // Count each English suggestion once per token session as shown,
+            // so acceptance rates have a denominator (Bangla already did).
+            if english.is_visible() && learning_enabled {
+                for word in english.suggestions() {
+                    if english_shown.insert(word.clone()) {
+                        let event = LearningEvent::SuggestionShown {
+                            word: word.clone(),
+                            language: Language::English,
+                            timestamp_ms: now_ms(),
+                        };
+                        if learn_tx.try_send(event).is_err() {
+                            learn_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            } else if english.token().is_empty() {
+                english_shown.clear();
             }
 
             // Requests are event-driven: one per changed English token while a
@@ -2978,6 +3131,12 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                     &mut last_anchor_generation,
                 );
             }
+            if ghost.visible && ghost_until_ms != 0 && now_ms() >= ghost_until_ms {
+                // English ghosts expire like Bangla ones; without this the
+                // hook kept swallowing Tab/arrows for a hint that had styled
+                // itself invisible long ago.
+                ghost.hide();
+            }
             if english.is_visible() {
                 if ghost.visible || !ghost.words.is_empty() {
                     ghost.hide();
@@ -2995,6 +3154,17 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                         .is_ok()
                     {
                         ghost.visible = true;
+                        ghost_until_ms = now_ms().saturating_add(GHOST_VISIBLE_MS);
+                        if learning_enabled {
+                            let event = LearningEvent::SuggestionShown {
+                                word: ghost.words[ghost.selected].clone(),
+                                language: Language::English,
+                                timestamp_ms: now_ms(),
+                            };
+                            if learn_tx.try_send(event).is_err() {
+                                learn_dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
             }
@@ -3003,7 +3173,10 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             okkhor_win::set_swallow_letters(false);
             fixed_composition.clear();
             hook.set_composition_state(false, false, false);
-            if !english.is_visible() && toast_until_ms == 0 {
+            // Never hide the window out from under a visible ghost: the
+            // ghost owns Tab/Up/Down while shown, so hiding its window
+            // without clearing it left an invisible card eating keys.
+            if !english.is_visible() && !ghost.visible && toast_until_ms == 0 {
                 hide_popup(&mut popup, ipc_state.as_deref());
             }
             // Tight poll only while a card is on screen; idle halves the
@@ -3105,6 +3278,16 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
                     {
                         ghost.visible = true;
                         ghost_until_ms = now_ms().saturating_add(GHOST_VISIBLE_MS);
+                        if learning_enabled {
+                            let event = LearningEvent::SuggestionShown {
+                                word: ghost.words[ghost.selected].clone(),
+                                language: Language::Bangla,
+                                timestamp_ms: now_ms(),
+                            };
+                            if learn_tx.try_send(event).is_err() {
+                                learn_dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
             }
@@ -3330,6 +3513,13 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
 
     if let Some(state) = ipc_state.as_deref() {
         state.ai().shutdown();
+    }
+    // Close the learning queue so the learn thread drains, performs its
+    // final snapshot save, and exits — joined here instead of racing
+    // process termination (which could lose the last minutes of learning).
+    drop(learn_tx);
+    if let Some(handle) = learn_handle.take() {
+        let _ = handle.join();
     }
     hook.stop();
     hotkey.stop();

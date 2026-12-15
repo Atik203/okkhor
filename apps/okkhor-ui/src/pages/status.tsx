@@ -388,32 +388,35 @@ export default function StatusPage({ readOnly }: { readOnly: boolean }) {
           <CardHeader>
             <CardTitle>Getting started</CardTitle>
           </CardHeader>
-          <CardContent>
-            <ol className="grid gap-3 text-sm text-neutral-600 dark:text-neutral-300">
-              <li className="flex gap-3">
-                <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-teal-700 text-[11px] font-bold text-white">
-                  1
-                </span>
-                Pick your layout and fonts in Settings. Avro is the default;
-                Khipro and Bijoy are one switch away.
-              </li>
-              <li className="flex gap-3">
-                <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-teal-700 text-[11px] font-bold text-white">
-                  2
-                </span>
-                Type anywhere. Press F9 to switch Bangla/English; the suggestion
-                list follows the caret and never steals focus.
-              </li>
-              <li className="flex gap-3">
-                <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-teal-700 text-[11px] font-bold text-white">
-                  3
-                </span>
-                <span>
-                  Add your own roman <span aria-hidden="true">→</span> Bangla words
-                  in Words. They rank first and stay encrypted on this PC.
-                </span>
-              </li>
-            </ol>
+          <CardContent className="grid gap-3 text-sm text-neutral-600 dark:text-neutral-300">
+            <p>
+              Type anywhere — the suggestion list follows the caret and never
+              steals focus. The gestures that matter:
+            </p>
+            <dl className="grid gap-2">
+              {[
+                ["Space / Enter", "Commit the highlighted Bangla word (Enter adds no space)"],
+                ["1–8 or ↑ ↓", "Pick a different candidate row"],
+                ["Esc", "Cancel — your typed roman text stays untouched"],
+                ["F9", "Switch Bangla / English"],
+                ["Ctrl+Alt+Shift+P", "Pause or resume capture"],
+                ["Tab", "Accept the English completion — or the grey next-word hint"],
+                ["Click outside the card", "Dismiss it; typed text stays"],
+              ].map(([key, action]) => (
+                <div key={key} className="flex items-baseline gap-3">
+                  <dt className="shrink-0 rounded border border-neutral-300 px-1.5 py-0.5 font-mono text-[11px] font-semibold dark:border-neutral-700">
+                    {key}
+                  </dt>
+                  <dd>{action}</dd>
+                </div>
+              ))}
+            </dl>
+            <p>
+              Full keyboard map is under <em>Keyboard map</em>. Bijoy output
+              needs the SutonnyMJ font installed (see README-BETA §6) —
+              Unicode works everywhere without it. Add your own roman → Bangla
+              words in Words; they rank first and stay encrypted on this PC.
+            </p>
           </CardContent>
         </Card>
       </div>

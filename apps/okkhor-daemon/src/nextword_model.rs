@@ -90,7 +90,9 @@ impl Models {
                 let _ = owner.slot(language).set(loaded);
             });
         if spawned.is_err() {
-            let _ = self.slot(language).set(None);
+            // A failed spawn must not disable the language for the whole
+            // process life: allow the next `ensure` to retry.
+            started.store(false, Ordering::Release);
         }
     }
 
@@ -186,6 +188,12 @@ impl Recent {
         self.words.is_empty()
     }
 
+    /// Forget the history (mode switch, pause): patterns from the other
+    /// language must not leak into this language's next-word context.
+    pub fn clear(&mut self) {
+        self.words.clear();
+    }
+
     /// Oldest-first context, at most `count` words.
     pub fn context(&self, count: usize) -> Vec<&str> {
         let start = self.words.len().saturating_sub(count);
@@ -253,22 +261,29 @@ pub fn candidates(
         return words;
     }
 
-    let mut scored: Vec<(f32, &str)> = ranked
+    // One batched personal-pattern lookup for the whole top-50 instead of a
+    // lock + normalization per candidate on the daemon loop.
+    let candidate_words: Vec<&str> = ranked
         .iter()
-        .filter_map(|(id, probability)| {
-            let word = model.word(*id);
-            if word.is_empty() || word.starts_with('<') {
-                return None;
-            }
-            let pattern = smriti.pattern_count(language, previous, previous_previous, word);
-            let boost = if pattern > 0 {
-                0.5 * ((pattern as f32) + 1.0).ln()
-            } else {
-                0.0
-            };
-            Some((probability.max(1e-12).ln() + boost, word))
-        })
+        .map(|(id, _)| model.word(*id))
+        .filter(|word| !word.is_empty() && !word.starts_with('<'))
         .collect();
+    let patterns = smriti.pattern_counts(language, previous, previous_previous, &candidate_words);
+    let mut scored: Vec<(f32, &str)> = Vec::with_capacity(candidate_words.len());
+    let mut pattern_iter = patterns.iter();
+    for (id, probability) in &ranked {
+        let word = model.word(*id);
+        if word.is_empty() || word.starts_with('<') {
+            continue;
+        }
+        let pattern = pattern_iter.next().copied().unwrap_or(0);
+        let boost = if pattern > 0 {
+            0.5 * ((pattern as f32) + 1.0).ln()
+        } else {
+            0.0
+        };
+        scored.push((probability.max(1e-12).ln() + boost, word));
+    }
     scored.sort_unstable_by(|left, right| {
         right
             .0

@@ -128,14 +128,14 @@ describe("quick bar", () => {
     expect(
       screen.getByRole("button", { name: "Drag to move quick bar" }),
     ).toBeInTheDocument();
-    // Everything rare lives in Settings; the bar is a typing surface, not a
-    // control panel.
+    // Encoding and the on-screen keyboard joined the bar in 1.0.3 (they were
+    // Settings-only before); the bar is still only typing-surface controls.
     expect(
       screen.queryByRole("button", { name: "Switch output to Bijoy" }),
-    ).toBeNull();
+    ).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: "Open on-screen keyboard" }),
-    ).toBeNull();
+      screen.queryByRole("button", { name: "On-screen keyboard" }),
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Exit Okkhor" })).toBeInTheDocument();
     // Resize is a window behavior, not a control button: it stays.
     expect(
@@ -314,7 +314,7 @@ describe("quick bar", () => {
     fireEvent.pointerDown(handle, { button: 0, isPrimary: true });
     expect(startResizeMock).toHaveBeenCalledWith("East");
   });
-  test("bar exposes only the seven typing-surface controls", async () => {
+  test("bar exposes only the nine typing-surface controls", async () => {
     mockOnline();
     const { container } = renderPage();
     await screen.findByRole("toolbar", { name: "Okkhor quick bar" });
@@ -326,6 +326,9 @@ describe("quick bar", () => {
       "Pause capture",
       "Add a word",
       "Collapse quick bar",
+      "Switch output to Bijoy",
+      "On-screen keyboard",
+      "Hide quick bar",
       "Open settings",
       "Exit Okkhor",
     ]);
@@ -333,6 +336,29 @@ describe("quick bar", () => {
     expect(
       screen.getByRole("button", { name: "Drag to move quick bar" }),
     ).toBeInTheDocument();
+  });
+
+  test("encoding, keyboard, and hide buttons call their commands", async () => {
+    mockOnline();
+    renderPage();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Switch output to Bijoy" }),
+    );
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("quickbar_cycle_encoding"),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "On-screen keyboard" }),
+    );
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("quickbar_open_keyboard"),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Hide quick bar" }),
+    );
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("quickbar_hide"),
+    );
   });
 
   test("bar is full-width 52px with no clipping and no native drag regions", async () => {
