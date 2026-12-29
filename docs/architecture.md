@@ -140,7 +140,10 @@ AI request ──► worker ──► cache ──► optional UI badge
   a disabled Settings placeholder, and Exit.
 - Per-user autostart through
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; the value is
-  `"<absolute path>" daemon` and is written without elevation.
+  `"<absolute path>" daemon` and is written without elevation. The same
+  enable/disable path also removes any legacy Startup-folder `Okkhor.lnk`
+  shortcut created by installers up to 1.0.4, so one toggle owns both login
+  entries and status reports either one.
 - Elevated windows: a non-elevated process cannot inject into them; report the
   limitation instead of silently failing.
 - IME on/off, RDP, touch keyboard, and multi-monitor are part of the test matrix.

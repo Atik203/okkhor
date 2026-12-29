@@ -53,7 +53,13 @@ VersionInfoVersion={#Version}.0
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
-Name: "startup"; Description: "Start Okkhor with Windows"; GroupDescription: "Shortcuts:"; Flags: unchecked
+
+[InstallDelete]
+; Up to 1.0.4 the installer created a Startup-folder shortcut while the
+; in-app "Start Okkhor with Windows" toggle only managed the Run key.
+; Autostart is owned by the Settings toggle now; remove any legacy shortcut
+; on upgrade so off really means off.
+Type: files; Name: "{userstartup}\Okkhor.lnk"
 
 [Files]
 ; The portable stage now bundles data\models; the installer installs those
@@ -68,7 +74,6 @@ Source: "{#ModelsDir}\onet-en-i8.oknm"; DestDir: "{localappdata}\Okkhor\data\mod
 Name: "{group}\Okkhor"; Filename: "{app}\Okkhor.exe"
 Name: "{group}\Uninstall Okkhor"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Okkhor"; Filename: "{app}\Okkhor.exe"; Tasks: desktopicon
-Name: "{userstartup}\Okkhor"; Filename: "{app}\Okkhor.exe"; Tasks: startup
 
 [Run]
 Filename: "{app}\Okkhor.exe"; Description: "Launch Okkhor"; Flags: nowait postinstall skipifsilent

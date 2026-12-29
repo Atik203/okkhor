@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey, VK_F9, VK_P, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -43,6 +43,8 @@ pub enum HotkeyError {
     Spawn(#[from] std::io::Error),
     #[error("the hotkey thread exited before it was ready")]
     ThreadGone,
+    #[error("the hotkey key token is not supported")]
+    InvalidKey,
     #[error("Win32 call {operation} failed with code {code}")]
     Win32 { operation: &'static str, code: i32 },
 }
@@ -63,6 +65,66 @@ impl HotkeySpec {
     pub const fn new(id: i32, modifiers: HOT_KEY_MODIFIERS, vk: u32) -> Self {
         Self { id, modifiers, vk }
     }
+}
+
+/// Virtual-key code for a canonical key token produced by
+/// `okkhor-ipc`'s hotkey parser (`"P"`, `"F5"`, `"Space"`, ...).
+///
+/// Returns `None` for anything outside the parser's allowlist, so an
+/// unvalidated token can never register an unintended chord.
+pub fn virtual_key_for_token(token: &str) -> Option<u32> {
+    if token.len() == 1 {
+        let byte = token.as_bytes()[0];
+        if byte.is_ascii_uppercase() || byte.is_ascii_digit() {
+            return Some(u32::from(byte));
+        }
+        return None;
+    }
+    if let Some(number) = token.strip_prefix('F')
+        && let Ok(n) = number.parse::<u32>()
+        && (1..=24).contains(&n)
+        && number.len() == n.to_string().len()
+    {
+        return Some(0x70 + n - 1);
+    }
+    let code = match token {
+        "Space" => 0x20,
+        "Tab" => 0x09,
+        "Enter" => 0x0D,
+        "Escape" => 0x1B,
+        "Backspace" => 0x08,
+        "Delete" => 0x2E,
+        "Insert" => 0x2D,
+        "Home" => 0x24,
+        "End" => 0x23,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "Up" => 0x26,
+        "Down" => 0x28,
+        "Left" => 0x25,
+        "Right" => 0x27,
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// Windows `RegisterHotKey` modifier flags for a chord, including
+/// `MOD_NOREPEAT`.
+pub fn chord_modifiers(ctrl: bool, alt: bool, shift: bool, win: bool) -> HOT_KEY_MODIFIERS {
+    let mut bits = MOD_NOREPEAT.0;
+    if ctrl {
+        bits |= MOD_CONTROL.0;
+    }
+    if alt {
+        bits |= MOD_ALT.0;
+    }
+    if shift {
+        bits |= MOD_SHIFT.0;
+    }
+    if win {
+        bits |= MOD_WIN.0;
+    }
+    HOT_KEY_MODIFIERS(bits)
 }
 
 /// Which binding the mode hotkey is actually using.
@@ -263,6 +325,28 @@ impl PauseHotkey {
         self.inner.start()
     }
 
+    /// Register the pause hotkey on a custom chord from settings. Any
+    /// previous registration is stopped first; an unsupported key token
+    /// leaves the current registration untouched.
+    pub fn start_chord(
+        &mut self,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        key: &str,
+    ) -> Result<(), HotkeyError> {
+        let vk = virtual_key_for_token(key).ok_or(HotkeyError::InvalidKey)?;
+        self.stop();
+        self.inner = GlobalHotkey::with_spec(HotkeySpec::new(
+            PAUSE_HOTKEY_ID,
+            chord_modifiers(ctrl, alt, shift, win),
+            vk,
+        ))
+        .with_name("okkhor-pause-hotkey");
+        self.inner.start()
+    }
+
     /// Poll for a hotkey press without blocking.
     pub fn try_next(&self) -> bool {
         self.inner.try_next()
@@ -361,6 +445,28 @@ impl ModeHotkey {
         self.inner.start()?;
         self.binding = binding;
         Ok(binding)
+    }
+
+    /// Register an explicit mode-toggle chord from settings, replacing any
+    /// active binding. An unsupported key token leaves the current binding
+    /// untouched.
+    pub fn start_chord(
+        &mut self,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+        key: &str,
+    ) -> Result<(), HotkeyError> {
+        let vk = virtual_key_for_token(key).ok_or(HotkeyError::InvalidKey)?;
+        self.stop();
+        self.inner = GlobalHotkey::with_spec(HotkeySpec::new(
+            MODE_HOTKEY_ID,
+            chord_modifiers(ctrl, alt, shift, win),
+            vk,
+        ))
+        .with_name("okkhor-mode-hotkey");
+        self.inner.start()
     }
 
     pub fn stop(&mut self) {
@@ -479,6 +585,62 @@ mod tests {
     fn fallback_chain_is_f9_then_ctrl_space_then_terminal() {
         assert_eq!(ModeBinding::F9.fallback(), Some(ModeBinding::CtrlSpace));
         assert_eq!(ModeBinding::CtrlSpace.fallback(), None);
+    }
+
+    #[test]
+    fn key_tokens_map_to_windows_virtual_keys() {
+        use super::virtual_key_for_token;
+        assert_eq!(virtual_key_for_token("P"), Some(0x50));
+        assert_eq!(virtual_key_for_token("0"), Some(0x30));
+        assert_eq!(virtual_key_for_token("F1"), Some(0x70));
+        assert_eq!(virtual_key_for_token("F9"), Some(0x78));
+        assert_eq!(virtual_key_for_token("F24"), Some(0x87));
+        assert_eq!(virtual_key_for_token("Space"), Some(0x20));
+        assert_eq!(virtual_key_for_token("Enter"), Some(0x0D));
+        assert_eq!(virtual_key_for_token("Escape"), Some(0x1B));
+        assert_eq!(virtual_key_for_token("PageDown"), Some(0x22));
+        assert_eq!(virtual_key_for_token("Right"), Some(0x27));
+        // Lowercase, F0/F25, bare modifiers and unknown names are rejected.
+        assert_eq!(virtual_key_for_token("p"), None);
+        assert_eq!(virtual_key_for_token("F0"), None);
+        assert_eq!(virtual_key_for_token("F25"), None);
+        assert_eq!(virtual_key_for_token("Ctrl"), None);
+        assert_eq!(virtual_key_for_token("PageDown "), None);
+        assert_eq!(virtual_key_for_token(""), None);
+    }
+
+    #[test]
+    fn chord_modifiers_include_norepeat_and_each_flag() {
+        use super::chord_modifiers;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_SHIFT, MOD_WIN};
+        assert_eq!(
+            chord_modifiers(false, false, false, false),
+            HOT_KEY_MODIFIERS(MOD_NOREPEAT.0)
+        );
+        assert_eq!(
+            chord_modifiers(true, false, false, false),
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_NOREPEAT.0)
+        );
+        assert_eq!(
+            chord_modifiers(true, true, true, true),
+            HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_WIN.0 | MOD_NOREPEAT.0)
+        );
+    }
+
+    #[test]
+    fn start_chord_rejects_unknown_tokens_without_registering() {
+        let mut pause = super::PauseHotkey::new();
+        assert!(matches!(
+            pause.start_chord(true, true, false, false, "bogus"),
+            Err(super::HotkeyError::InvalidKey)
+        ));
+        assert!(!pause.is_running());
+        let mut mode = super::ModeHotkey::new();
+        assert!(matches!(
+            mode.start_chord(false, false, false, false, "f9"),
+            Err(super::HotkeyError::InvalidKey)
+        ));
+        assert!(!mode.is_running());
     }
 
     #[test]

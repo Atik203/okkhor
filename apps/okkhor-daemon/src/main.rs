@@ -457,6 +457,26 @@ fn resolve_uninstall_target(arg: &str) -> Option<&str> {
     Some(arg)
 }
 
+/// Popup text face from Settings: a custom family wins when set, otherwise
+/// the chosen Unicode font (the popup renders Bangla as Unicode text).
+#[cfg(windows)]
+fn popup_font_family(settings: &okkhor_ipc::settings::Settings) -> String {
+    use okkhor_ipc::settings::FontUnicode;
+    if let Some(custom) = settings
+        .font_family
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return custom.to_owned();
+    }
+    match settings.font_unicode {
+        FontUnicode::Kalpurush => "Kalpurush".to_owned(),
+        FontUnicode::SiyamRupali => "Siyam Rupali".to_owned(),
+        FontUnicode::NotoSansBengali => "Noto Sans Bengali".to_owned(),
+    }
+}
+
 /// Convert composed Unicode text to the commit-time output encoding.
 ///
 /// Unicode passes through unchanged. Bijoy applies
@@ -2123,38 +2143,45 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             return;
         };
         let mut toggle_ok = false;
-        match okkhor_win::ModeBinding::parse(&toggle) {
-            Some(binding) if *mode_ready && mode_hotkey.binding() == binding => {
-                toggle_ok = true;
-            }
-            Some(binding) => match mode_hotkey.start_with(binding) {
-                Ok(actual) => {
+        if let Ok(chord) = okkhor_ipc::settings::parse_toggle_hotkey(&toggle) {
+            let is_f9 =
+                !chord.ctrl && !chord.alt && !chord.shift && !chord.win && chord.key == "F9";
+            let result = if is_f9 {
+                mode_hotkey.stop();
+                mode_hotkey
+                    .start_with(okkhor_win::ModeBinding::F9)
+                    .map(|_| ())
+            } else {
+                mode_hotkey.start_chord(chord.ctrl, chord.alt, chord.shift, chord.win, &chord.key)
+            };
+            match result {
+                Ok(()) => {
                     *mode_ready = true;
-                    toggle_ok = actual == binding;
+                    toggle_ok = true;
                 }
                 Err(_) => {
                     *mode_ready = false;
                 }
-            },
-            None => {}
+            }
         }
         if !toggle_ok {
             logger.error(logging::Scope::Hotkey, "hotkey_rebind", None);
         }
         let mut pause_ok = false;
-        if pause_is_default(&pause) {
-            if pause_hotkey.is_running() {
-                pause_ok = true;
-            } else {
-                pause_hotkey.stop();
-                match pause_hotkey.start() {
-                    Ok(()) => {
-                        *pause_ready = true;
-                        pause_ok = true;
-                    }
-                    Err(_) => {
-                        *pause_ready = false;
-                    }
+        if let Ok(chord) = okkhor_ipc::settings::parse_hotkey(&pause) {
+            match pause_hotkey.start_chord(
+                chord.ctrl,
+                chord.alt,
+                chord.shift,
+                chord.win,
+                &chord.key,
+            ) {
+                Ok(()) => {
+                    *pause_ready = true;
+                    pause_ok = true;
+                }
+                Err(_) => {
+                    *pause_ready = false;
                 }
             }
         }
@@ -2162,17 +2189,6 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             logger.error(logging::Scope::Hotkey, "hotkey_rebind", None);
         }
         state.note_rebound(toggle_ok, pause_ok);
-    }
-
-    /// Whether `pause` names the daemon's baked chord (the only one a
-    /// `PauseHotkey` can register). Compared parsed, not verbatim, so
-    /// `ctrl+alt+shift+p` counts as the default too.
-    fn pause_is_default(pause: &str) -> bool {
-        use okkhor_ipc::settings::parse_hotkey;
-        match (parse_hotkey(pause), parse_hotkey("Ctrl+Alt+Shift+P")) {
-            (Ok(got), Ok(want)) => got == want,
-            _ => false,
-        }
     }
 
     let logger = logging::init();
@@ -2197,16 +2213,6 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         return Err(error.into());
     }
 
-    let mut hotkey = PauseHotkey::new();
-    let mut hotkey_ready = match hotkey.start() {
-        Ok(()) => true,
-        Err(error) => {
-            logger.error(logging::Scope::Hotkey, "hotkey_start", None);
-            eprintln!("daemon: pause hotkey unavailable: {error}");
-            false
-        }
-    };
-
     let mut tray = match TrayIcon::new() {
         Ok(tray) => tray,
         Err(error) => {
@@ -2224,6 +2230,27 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         Err(kind) => {
             logger.error(logging::Scope::Ipc, kind, None);
             None
+        }
+    };
+
+    // Register the saved chords at startup, not only after a settings save:
+    // a custom toggle/pause chord must survive daemon restarts. Missing or
+    // invalid saved values fall back to the documented defaults.
+    let saved_chords = ipc_state.as_deref().and_then(|state| state.hotkey_chords());
+    let pause_text = saved_chords
+        .as_ref()
+        .map_or_else(|| "Ctrl+Alt+Shift+P".to_owned(), |(_, pause)| pause.clone());
+    let mut hotkey = PauseHotkey::new();
+    let pause_result = match okkhor_ipc::settings::parse_hotkey(&pause_text) {
+        Ok(chord) => hotkey.start_chord(chord.ctrl, chord.alt, chord.shift, chord.win, &chord.key),
+        Err(_) => hotkey.start(),
+    };
+    let mut hotkey_ready = match pause_result {
+        Ok(()) => true,
+        Err(error) => {
+            logger.error(logging::Scope::Hotkey, "hotkey_start", None);
+            eprintln!("daemon: pause hotkey unavailable: {error}");
+            false
         }
     };
 
@@ -2371,6 +2398,12 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
     };
     let mut last_save_failures_seen = 0u64;
     let mut last_hook_drops_seen = 0u64;
+
+    #[cfg(windows)]
+    if let Some(state) = ipc_state.as_deref() {
+        let settings = state.current_settings();
+        okkhor_win::set_preferred_font_face(Some(&popup_font_family(&settings)));
+    }
 
     let mut popup = match SuggestionPopup::new() {
         Ok(window) => Some(window),
@@ -2541,7 +2574,8 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             state.set_mode_live(ipc_input_mode(*mode));
             persist_mode(state, *mode);
         }
-        if show_mode_toast(popup, logger, *mode, live, caret, caret_generation) {
+        let toast_enabled = state.is_none_or(|state| state.show_toggle_toast());
+        if toast_enabled && show_mode_toast(popup, logger, *mode, live, caret, caret_generation) {
             *toast_until_ms = now_ms().saturating_add(MODE_TOAST_MS);
         } else {
             *toast_until_ms = 0;
@@ -2558,27 +2592,57 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
         mode.as_str()
     );
     if hotkey_ready {
-        println!("daemon: Ctrl+Alt+Shift+P toggles capture");
+        println!("daemon: {pause_text} toggles capture");
     }
-    // Mode hotkey: F9 by default, Ctrl+Space if F9 is already claimed.
+    // Mode hotkey: the saved chord; the default F9 still falls back to
+    // Ctrl+Space when another app has already claimed it.
+    let toggle_text = saved_chords
+        .as_ref()
+        .map_or_else(|| "F9".to_owned(), |(toggle, _)| toggle.clone());
+    let mut mode_label = toggle_text.clone();
     let mut mode_hotkey = ModeHotkey::new();
-    let mut mode_hotkey_ready = match mode_hotkey.start() {
-        Ok(binding) => {
-            println!("daemon: {} toggles Bangla/English", binding.name());
-            if binding != okkhor_win::ModeBinding::F9 {
-                // One-time, text-free notice: the setting stays editable and
-                // no admin was involved.
-                logger.error(logging::Scope::Hotkey, "hotkey_fallback", None);
-                eprintln!("daemon: F9 unavailable; using Ctrl+Space for mode toggle");
+    let mut mode_hotkey_ready = match okkhor_ipc::settings::parse_toggle_hotkey(&toggle_text) {
+        Ok(chord)
+            if !chord.ctrl && !chord.alt && !chord.shift && !chord.win && chord.key == "F9" =>
+        {
+            match mode_hotkey.start() {
+                Ok(binding) => {
+                    if binding != okkhor_win::ModeBinding::F9 {
+                        // One-time, text-free notice: the setting stays editable
+                        // and no admin was involved.
+                        logger.error(logging::Scope::Hotkey, "hotkey_fallback", None);
+                        eprintln!("daemon: F9 unavailable; using Ctrl+Space for mode toggle");
+                        mode_label = binding.name().to_owned();
+                    }
+                    true
+                }
+                Err(error) => {
+                    logger.error(logging::Scope::Hotkey, "hotkey_start", None);
+                    eprintln!("daemon: mode hotkey unavailable: {error}");
+                    false
+                }
             }
-            true
         }
-        Err(error) => {
+        Ok(chord) => {
+            match mode_hotkey.start_chord(chord.ctrl, chord.alt, chord.shift, chord.win, &chord.key)
+            {
+                Ok(()) => true,
+                Err(error) => {
+                    logger.error(logging::Scope::Hotkey, "hotkey_start", None);
+                    eprintln!("daemon: mode hotkey unavailable: {error}");
+                    false
+                }
+            }
+        }
+        Err(_) => {
             logger.error(logging::Scope::Hotkey, "hotkey_start", None);
-            eprintln!("daemon: mode hotkey unavailable: {error}");
+            eprintln!("daemon: mode hotkey unavailable");
             false
         }
     };
+    if mode_hotkey_ready {
+        println!("daemon: {mode_label} toggles Bangla/English");
+    }
     if mode == crate::InputMode::English {
         println!("daemon: English mode: typing passes through (F9 toggles Bangla)");
     } else {
@@ -2689,7 +2753,9 @@ fn run_daemon(options: DaemonOptions) -> Result<(), Box<dyn Error>> {
             // it when a settings apply actually bumped the sequence.
             if state.apply_seq() != last_layout_seq {
                 last_layout_seq = state.apply_seq();
-                let live_layout = state.status().layout;
+                let settings = state.current_settings();
+                okkhor_win::set_preferred_font_face(Some(&popup_font_family(&settings)));
+                let live_layout = settings.layout.clone();
                 if live_layout != layout_code {
                     layout_code = live_layout;
                     let (next, health) =
@@ -4120,6 +4186,22 @@ mod tests {
         injectable_text, parse_daemon_args, parse_fonts_args, resolve_uninstall_target,
         same_target, select_fonts_dir,
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn popup_font_family_uses_custom_then_unicode_setting() {
+        use okkhor_ipc::settings::{FontUnicode, Settings};
+        let mut settings = Settings::default();
+        assert_eq!(super::popup_font_family(&settings), "Kalpurush");
+        settings.font_unicode = FontUnicode::NotoSansBengali;
+        assert_eq!(super::popup_font_family(&settings), "Noto Sans Bengali");
+        settings.font_unicode = FontUnicode::SiyamRupali;
+        assert_eq!(super::popup_font_family(&settings), "Siyam Rupali");
+        settings.font_family = Some("Noto Serif Bengali".to_owned());
+        assert_eq!(super::popup_font_family(&settings), "Noto Serif Bengali");
+        settings.font_family = Some("   ".to_owned());
+        assert_eq!(super::popup_font_family(&settings), "Siyam Rupali");
+    }
 
     #[cfg(windows)]
     #[test]

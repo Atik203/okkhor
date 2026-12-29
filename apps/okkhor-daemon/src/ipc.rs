@@ -161,7 +161,7 @@ pub fn live_plan(patch: &SettingsPatch) -> LivePlan {
     flag!(patch.accent, "accent", false);
     flag!(patch.font_scale, "font_scale", false);
     flag!(patch.font_family, "font_family", false);
-    flag!(patch.font_unicode, "font_unicode", true);
+    flag!(patch.font_unicode, "font_unicode", false);
     flag!(patch.font_bijoy, "font_bijoy", true);
     flag!(patch.popup_enabled, "popup_enabled", false);
     flag!(patch.popup_max_items, "popup_max_items", false);
@@ -228,6 +228,7 @@ pub struct DaemonState<P> {
     popup_enabled: AtomicBool,
     popup_max_items: AtomicU8,
     toggle_sound: AtomicBool,
+    show_toggle_toast: AtomicBool,
     learning: AtomicBool,
     english_suggestions: AtomicBool,
     inline_preedit: AtomicBool,
@@ -341,6 +342,7 @@ impl<P: Protector> DaemonState<P> {
             popup_enabled: AtomicBool::new(current.popup_enabled),
             popup_max_items: AtomicU8::new(current.popup_max_items),
             toggle_sound: AtomicBool::new(current.toggle_sound),
+            show_toggle_toast: AtomicBool::new(current.show_toggle_toast),
             learning: AtomicBool::new(current.learning_enabled),
             english_suggestions: AtomicBool::new(current.english_suggestions),
             inline_preedit: AtomicBool::new(current.inline_preedit),
@@ -462,6 +464,11 @@ impl<P: Protector> DaemonState<P> {
     /// Whether a mode change plays the feedback click (live mirror).
     pub fn toggle_sound(&self) -> bool {
         self.toggle_sound.load(Ordering::SeqCst)
+    }
+
+    /// Whether a hotkey/tray mode change shows the short toast (live mirror).
+    pub fn show_toggle_toast(&self) -> bool {
+        self.show_toggle_toast.load(Ordering::SeqCst)
     }
 
     /// Rows the popup may show (live mirror of `popup_max_items`, 1-10).
@@ -594,6 +601,8 @@ impl<P: Protector> DaemonState<P> {
             .store(merged.popup_max_items, Ordering::SeqCst);
         self.toggle_sound
             .store(merged.toggle_sound, Ordering::SeqCst);
+        self.show_toggle_toast
+            .store(merged.show_toggle_toast, Ordering::SeqCst);
         self.learning
             .store(merged.learning_enabled, Ordering::SeqCst);
         self.english_suggestions
@@ -1124,11 +1133,8 @@ mod tests {
             ..SettingsPatch::default()
         };
         let plan = live_plan(&patch);
-        assert_eq!(plan.immediate, vec!["theme"]);
-        assert_eq!(
-            plan.deferred,
-            vec!["font_unicode", "toggle_hotkey", "pause_hotkey"]
-        );
+        assert_eq!(plan.immediate, vec!["theme", "font_unicode"]);
+        assert_eq!(plan.deferred, vec!["toggle_hotkey", "pause_hotkey"]);
     }
 
     #[test]
@@ -1178,6 +1184,12 @@ mod tests {
                 input_mode: Some(InputMode::English),
                 output_encoding: Some(OutputEncoding::Bijoy),
                 learning_enabled: Some(false),
+                show_toggle_toast: Some(false),
+                toggle_sound: Some(false),
+                inline_preedit: Some(false),
+                english_suggestions: Some(false),
+                popup_enabled: Some(false),
+                popup_max_items: Some(4),
                 ..SettingsPatch::default()
             })
             .expect("applies");
@@ -1185,6 +1197,12 @@ mod tests {
         assert_eq!(state.mode(), InputMode::English);
         assert_eq!(state.encoding(), OutputEncoding::Bijoy);
         assert!(!state.learning());
+        assert!(!state.show_toggle_toast());
+        assert!(!state.toggle_sound());
+        assert!(!state.inline_preedit());
+        assert!(!state.english_suggestions());
+        assert!(!state.popup_enabled());
+        assert_eq!(state.popup_max_items(), 4);
         assert_eq!(outcome, LiveApply::Applied);
         assert_eq!(state.last_apply(), LiveApply::Applied);
 

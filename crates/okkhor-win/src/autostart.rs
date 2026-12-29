@@ -5,10 +5,17 @@
 //! current executable followed by the daemon argument, so the same binary can
 //! also be used for the self-check and manual demos.
 //!
-//! Tests cover the command string and constants only. They never read or write
-//! the real registry.
+//! Installers up to 1.0.4 also created a shortcut named `Okkhor.lnk` in the
+//! per-user Startup folder. In-app autostart only touched the `Run` key, so
+//! turning the setting off left that shortcut behind and Okkhor kept opening
+//! at login. Both entry points are now managed together: [`disable`] removes
+//! both, [`enable`] writes the `Run` value and removes any legacy shortcut,
+//! and [`is_enabled`] reports either one.
+//!
+//! Tests cover the command string, constants and pure path helper only. They
+//! never read or write the real registry or Startup folder.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
@@ -21,6 +28,8 @@ use windows::core::{PCWSTR, w};
 pub const AUTOSTART_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Value name owned by Okkhor.
 pub const AUTOSTART_VALUE_NAME: &str = "Okkhor";
+/// Legacy Startup-folder shortcut file name written by older installers.
+pub const LEGACY_STARTUP_SHORTCUT: &str = "Okkhor.lnk";
 /// Argument that tells the daemon binary to stay resident.
 pub const DAEMON_ARGUMENT: &str = "daemon";
 
@@ -38,6 +47,35 @@ pub enum AutostartError {
     Nul,
     #[error("Win32 call {operation} failed with code {code}")]
     Win32 { operation: &'static str, code: i32 },
+    #[error("file operation {operation} failed with code {code}")]
+    Io { operation: &'static str, code: i32 },
+}
+
+/// Path of the legacy Startup-folder shortcut under a given `%APPDATA%`.
+pub fn startup_shortcut_path_in(appdata: &Path) -> PathBuf {
+    appdata
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Startup")
+        .join(LEGACY_STARTUP_SHORTCUT)
+}
+
+/// Path of the legacy Startup-folder shortcut for the current user.
+pub fn startup_shortcut_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|appdata| startup_shortcut_path_in(Path::new(&appdata)))
+}
+
+fn remove_startup_shortcut(path: &Path) -> Result<bool, AutostartError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(AutostartError::Io {
+            operation: "remove_file",
+            code: error.raw_os_error().unwrap_or(0),
+        }),
+    }
 }
 
 /// Build the command line stored in the `Run` value.
@@ -80,33 +118,46 @@ pub fn enable(executable: &Path) -> Result<(), AutostartError> {
     if status.is_err() {
         return Err(win32("RegSetValueExW", status.0));
     }
+    // Keep a single login entry: remove any Startup-folder shortcut left by
+    // older installers so the two mechanisms cannot both launch at login.
+    if let Some(path) = startup_shortcut_path() {
+        remove_startup_shortcut(&path)?;
+    }
     Ok(())
 }
 
-/// Remove the Okkhor value. Returns `false` when it was not present.
+/// Remove the Okkhor value and any legacy Startup-folder shortcut. Returns
+/// `false` when neither entry existed.
 pub fn disable() -> Result<bool, AutostartError> {
-    let key = match open_run_key(KEY_SET_VALUE) {
-        Ok(key) => key,
-        Err(AutostartError::Win32 { code, .. }) if code == ERROR_FILE_NOT_FOUND.0 as i32 => {
-            return Ok(false);
+    let run_removed = match open_run_key(KEY_SET_VALUE) {
+        Ok(key) => {
+            // SAFETY: key is an open HKEY owned by `key` and the value name is
+            // a valid null-terminated string.
+            let status = unsafe { RegDeleteValueW(key.0, AUTOSTART_VALUE_NAME_W) };
+            if status == ERROR_FILE_NOT_FOUND {
+                false
+            } else if status.is_err() {
+                return Err(win32("RegDeleteValueW", status.0));
+            } else {
+                true
+            }
         }
+        Err(AutostartError::Win32 { code, .. }) if code == ERROR_FILE_NOT_FOUND.0 as i32 => false,
         Err(error) => return Err(error),
     };
-
-    // SAFETY: key is an open HKEY owned by `key` and the value name is a valid
-    // null-terminated string.
-    let status = unsafe { RegDeleteValueW(key.0, AUTOSTART_VALUE_NAME_W) };
-    if status == ERROR_FILE_NOT_FOUND {
-        Ok(false)
-    } else if status.is_err() {
-        Err(win32("RegDeleteValueW", status.0))
-    } else {
-        Ok(true)
-    }
+    let shortcut_removed = match startup_shortcut_path() {
+        Some(path) => remove_startup_shortcut(&path)?,
+        None => false,
+    };
+    Ok(run_removed || shortcut_removed)
 }
 
-/// Whether the per-user autostart value exists.
+/// Whether either login entry exists (the `Run` value or the legacy
+/// Startup-folder shortcut).
 pub fn is_enabled() -> Result<bool, AutostartError> {
+    if startup_shortcut_path().is_some_and(|path| path.is_file()) {
+        return Ok(true);
+    }
     let key = match open_run_key(KEY_QUERY_VALUE) {
         Ok(key) => key,
         Err(AutostartError::Win32 { code, .. }) if code == ERROR_FILE_NOT_FOUND.0 as i32 => {
@@ -219,9 +270,10 @@ impl Drop for RegistryKey {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOSTART_KEY, AUTOSTART_VALUE_NAME, AutostartError, DAEMON_ARGUMENT, autostart_command,
+        AUTOSTART_KEY, AUTOSTART_VALUE_NAME, AutostartError, DAEMON_ARGUMENT,
+        LEGACY_STARTUP_SHORTCUT, autostart_command, startup_shortcut_path_in,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn command_quotes_a_path_with_spaces_and_appends_the_daemon_argument() {
@@ -256,6 +308,17 @@ mod tests {
             r"Software\Microsoft\Windows\CurrentVersion\Run"
         );
         assert_eq!(AUTOSTART_VALUE_NAME, "Okkhor");
+    }
+
+    #[test]
+    fn legacy_shortcut_lives_in_the_per_user_startup_folder() {
+        assert_eq!(LEGACY_STARTUP_SHORTCUT, "Okkhor.lnk");
+        assert_eq!(
+            startup_shortcut_path_in(Path::new(r"C:\Users\me\AppData\Roaming")),
+            PathBuf::from(
+                r"C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Okkhor.lnk"
+            )
+        );
     }
 
     #[test]

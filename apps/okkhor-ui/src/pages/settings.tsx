@@ -488,8 +488,11 @@ export default function SettingsPage({ readOnly }: { readOnly: boolean }) {
       queryClient.setQueryData(["settings"], settings);
       reset(toForm(settings));
       // The AI card gates on daemon truth, so an enable/disable toggle only
-      // takes effect after this refresh.
+      // takes effect after this refresh. Status/quickbar refresh immediately
+      // too instead of waiting for their poll intervals.
       void queryClient.invalidateQueries({ queryKey: ["ai-status"] });
+      void queryClient.invalidateQueries({ queryKey: ["status"] });
+      void queryClient.invalidateQueries({ queryKey: ["quickbar"] });
       toast.success("Settings saved.");
     },
     onError: (error) => toast.error(describeError(error)),
@@ -824,8 +827,8 @@ export default function SettingsPage({ readOnly }: { readOnly: boolean }) {
               {...register("toggle_hotkey")}
             />
             <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              One key (F9), or a chord like Ctrl+Space — modifiers joined with
-              +, no spaces.
+              A function key (F1–F24), or a chord like Ctrl+Space — modifiers
+              joined with +, no spaces.
             </p>
             <FieldError message={errors.toggle_hotkey?.message} />
           </Field>
@@ -874,6 +877,7 @@ export default function SettingsPage({ readOnly }: { readOnly: boolean }) {
               <ToggleRow
                 name="autostart"
                 label="Start Okkhor with Windows"
+                description="Starts the typing engine and tray icon when you sign in."
                 checked={field.value}
                 onChange={field.onChange}
                 disabled={readOnly}
@@ -901,7 +905,7 @@ export default function SettingsPage({ readOnly }: { readOnly: boolean }) {
               <ToggleRow
                 name="quickbar_visible"
                 label="Show quick bar"
-                description="Compact always-on-top bar (launched with --quickbar)."
+                description="Compact always-on-top typing bar. Applies immediately."
                 checked={field.value}
                 onChange={field.onChange}
                 disabled={readOnly}

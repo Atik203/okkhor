@@ -15,7 +15,7 @@
 //! painting and are dropped on hide.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -299,6 +299,8 @@ struct PopupInner {
     font: HFONT,
     font_bold: HFONT,
     font_dpi: u32,
+    /// Face name the live fonts were created with.
+    face: String,
     theme: PopupTheme,
     layout: PopupLayout,
     client_w: i32,
@@ -434,9 +436,10 @@ impl SuggestionPopup {
             inner: Box::new(PopupInner {
                 window,
                 content: PopupContent::Hidden,
-                font: create_font(face, dpi, false),
-                font_bold: create_font(face, dpi, true),
+                font: create_font(&face, dpi, false),
+                font_bold: create_font(&face, dpi, true),
                 font_dpi: dpi,
+                face,
                 theme: current_theme(),
                 layout,
                 client_w: 1,
@@ -499,7 +502,7 @@ impl SuggestionPopup {
         let inner = &mut *self.inner;
         let dpi = if anchor.dpi == 0 { 96 } else { anchor.dpi };
         let theme = current_theme();
-        if theme != inner.theme || dpi != inner.font_dpi {
+        if theme != inner.theme || dpi != inner.font_dpi || pick_font_face() != inner.face {
             inner.recreate_fonts(dpi);
             inner.theme = theme;
         }
@@ -590,7 +593,7 @@ impl SuggestionPopup {
         let inner = &mut *self.inner;
         let dpi = if anchor.dpi == 0 { 96 } else { anchor.dpi };
         let theme = current_theme();
-        if theme != inner.theme || dpi != inner.font_dpi {
+        if theme != inner.theme || dpi != inner.font_dpi || pick_font_face() != inner.face {
             inner.recreate_fonts(dpi);
             inner.theme = theme;
         }
@@ -631,7 +634,7 @@ impl SuggestionPopup {
         let dpi = unsafe { GetDpiForWindow(inner.window) };
         let dpi = if dpi == 0 { 96 } else { dpi };
         let theme = current_theme();
-        if theme != inner.theme || dpi != inner.font_dpi {
+        if theme != inner.theme || dpi != inner.font_dpi || pick_font_face() != inner.face {
             inner.recreate_fonts(dpi);
             inner.theme = theme;
         }
@@ -776,8 +779,8 @@ impl Drop for SuggestionPopup {
 impl PopupInner {
     fn recreate_fonts(&mut self, dpi: u32) {
         let face = pick_font_face();
-        let regular = create_font(face, dpi, false);
-        let bold = create_font(face, dpi, true);
+        let regular = create_font(&face, dpi, false);
+        let bold = create_font(&face, dpi, true);
         // SAFETY: both handles are owned by this popup; null handles are
         // guarded so a failed creation never deletes anything.
         unsafe {
@@ -791,6 +794,7 @@ impl PopupInner {
         self.font = regular;
         self.font_bold = bold;
         self.font_dpi = dpi;
+        self.face = face;
         // Every cached extent was measured with the old font and DPI.
         self.width_cache.clear();
     }
@@ -1162,16 +1166,40 @@ fn ensure_class_registered() -> Result<(), PopupError> {
     Ok(())
 }
 
-/// Preferred Bengali-capable font, first installed match wins. GDI font
-/// mapping still substitutes per-character, so an unexpected miss degrades to
-/// a readable fallback rather than tofu.
-fn pick_font_face() -> &'static str {
-    for face in ["Kalpurush", "Noto Sans Bengali", "Nirmala UI", "Segoe UI"] {
+/// Preferred popup face from Settings (`font_unicode` or a custom family).
+/// The daemon updates it when settings change; `pick_font_face` uses it only
+/// when that family is installed, otherwise it falls back to the default list.
+static PREFERRED_FONT_FACE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub fn set_preferred_font_face(face: Option<&str>) {
+    let slot = PREFERRED_FONT_FACE.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+    *guard = face
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+}
+
+/// Bengali-capable popup font: the installed Settings choice first, then the
+/// built-in preference order. GDI font mapping still substitutes per-character,
+/// so an unexpected miss degrades to a readable fallback rather than tofu.
+fn pick_font_face() -> String {
+    let preferred = PREFERRED_FONT_FACE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    if let Some(face) = preferred.as_deref() {
         if crate::fonts::is_font_installed(face) {
-            return face;
+            return (*face).to_owned();
         }
     }
-    "Segoe UI"
+    for face in ["Kalpurush", "Noto Sans Bengali", "Nirmala UI", "Segoe UI"] {
+        if crate::fonts::is_font_installed(face) {
+            return (*face).to_owned();
+        }
+    }
+    "Segoe UI".to_owned()
 }
 
 fn create_font(face: &str, dpi: u32, bold: bool) -> HFONT {
@@ -1450,6 +1478,7 @@ mod tests {
                 font: Default::default(),
                 font_bold: Default::default(),
                 font_dpi: 96,
+                face: String::new(),
                 theme: PopupTheme::Light,
                 layout: layout_for_items(0, 96, 0),
                 client_w: 1,

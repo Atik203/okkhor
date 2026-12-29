@@ -265,9 +265,14 @@ timeout, 5 s per-request deadline.
 
 Live-apply (the daemon never lies about it): input mode, output encoding,
 pause/capture, popup enable, learning flag, and autostart take effect
-immediately. Hotkey changes re-register where feasible (F9 / Ctrl+Space and
-the default pause chord); anything else is persisted and reported deferred.
-Fonts are validated, not installed. `popup_max_items` is persisted for the
+immediately. Toggle/pause hotkey changes register any valid function key or
+chord live and saved chords are registered at daemon startup; a chord the OS
+refuses stays persisted and is reported deferred (default F9 still falls back
+to Ctrl+Space at startup). Quick-bar visibility, collapse, position and
+opacity apply to the live bar immediately on Save. `font_unicode` and
+`font_family` select the suggestion popup face when installed; `font_bijoy`
+remains a stored document-font preference (fonts are validated, not
+installed). `popup_max_items` is persisted for the
 UI's own rendering; the native popup keeps the engine's 5-candidate cap.
 
 ## On-screen keyboard (`#/keyboard`)

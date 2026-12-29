@@ -3,6 +3,43 @@
 All notable changes to Okkhor are recorded here. The project follows Semantic
 Versioning once it reaches 1.0.
 
+## [1.0.5] - 2026-12-30
+
+### Fixed
+
+- **"Start Okkhor with Windows" off now really stops it starting at login.**
+  Older installers created a Startup-folder shortcut that the in-app toggle
+  never touched; the toggle only managed the registry `Run` value, so
+  turning it off left the shortcut launching Okkhor at every sign-in. The
+  toggle now owns both entry points: disabling removes the `Run` value and
+  any legacy `Okkhor.lnk` shortcut, enabling writes the `Run` value and
+  clears the stale shortcut, and the installer no longer creates a startup
+  shortcut (and deletes legacy ones on upgrade). `okkhor autostart status`
+  reports either entry.
+- **"Show toggle toast" now works.** It was persisted and listed as live
+  but the daemon never read it; the hotkey/tray mode toggle now suppresses
+  the toast when the setting is off.
+- **Toggle and pause hotkeys honor settings and persist across restarts.**
+  The daemon used to register only F9/Ctrl+Space and the fixed pause chord
+  and ignored saved custom chords until the setting was saved again.
+  Startup now registers the saved chords, and any valid chord or function
+  key accepted by the settings grammar registers live; conflicts still log
+  as deferred.
+- **Quick-bar settings apply immediately from Settings.** Turning "Show
+  quick bar" on/off, collapsing/expanding, setting X/Y or automatic
+  position, and changing opacity now update the live bar right away instead
+  of waiting for a restart; setting changes also refresh the bar/status
+  views without waiting for the poll interval.
+- **Unicode font and custom font family apply to the suggestion popup.**
+  The popup ignored these advanced settings; the chosen installed family is
+  now used (with safe fallback when not installed) and refreshed live on
+  the next show.
+
+### Changed
+
+- Settings hints describe the actual accepted hotkey grammar, the autostart
+  scope, and the quick bar toggle behavior.
+
 ## [1.0.4] - 2026-12-16
 
 ### Fixed

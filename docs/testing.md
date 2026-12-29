@@ -101,8 +101,10 @@ Manual smoke tests in a disposable session:
   confirm the icon disappears on exit.
 - `okkhor daemon`: confirm the tray Pause item and the pause hotkey both change
   capture state, then exit from the tray.
-- `okkhor autostart status`: read-only check of the per-user `Run` value.
-  `enable` and `disable` change `HKCU`; do not run them in automated tests.
+- `okkhor autostart status`: read-only check of the per-user `Run` value
+  and legacy `Okkhor.lnk` Startup-folder shortcut (either reports enabled).
+  `enable` and `disable` change `HKCU` and the Startup folder; do not run
+  them in automated tests.
 - Inspect `%LOCALAPPDATA%\Okkhor\logs\okkhor.log` after a daemon start and
   confirm it contains only `startup`, `command`, and `error` records with
   allowlisted fields.

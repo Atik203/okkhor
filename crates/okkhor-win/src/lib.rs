@@ -58,8 +58,9 @@ pub use input::{
 
 #[cfg(windows)]
 pub use autostart::{
-    AUTOSTART_KEY, AUTOSTART_VALUE_NAME, AutostartError, DAEMON_ARGUMENT, autostart_command,
-    disable as disable_autostart, enable as enable_autostart, is_enabled as is_autostart_enabled,
+    AUTOSTART_KEY, AUTOSTART_VALUE_NAME, AutostartError, DAEMON_ARGUMENT, LEGACY_STARTUP_SHORTCUT,
+    autostart_command, disable as disable_autostart, enable as enable_autostart,
+    is_enabled as is_autostart_enabled, startup_shortcut_path, startup_shortcut_path_in,
 };
 #[cfg(windows)]
 pub use caret::{
@@ -69,9 +70,14 @@ pub use caret::{
 #[cfg(windows)]
 pub use filemap::{FileMapError, map_file_readonly};
 #[cfg(windows)]
-pub use hotkey::{GlobalHotkey, HotkeyError, HotkeySpec, ModeBinding, ModeHotkey, PauseHotkey};
+pub use hotkey::{
+    GlobalHotkey, HotkeyError, HotkeySpec, ModeBinding, ModeHotkey, PauseHotkey, chord_modifiers,
+    virtual_key_for_token,
+};
 #[cfg(windows)]
-pub use popup::{MAX_ITEMS, PopupError, PopupMetrics, PopupTheme, SuggestionPopup};
+pub use popup::{
+    MAX_ITEMS, PopupError, PopupMetrics, PopupTheme, SuggestionPopup, set_preferred_font_face,
+};
 pub use quickbar_show::{
     QUICKBAR_SHOW_EVENT, QuickbarShowError, QuickbarShowWaiter, signal_quickbar_show,
     spawn_quickbar_show_listener,

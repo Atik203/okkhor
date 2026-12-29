@@ -225,6 +225,7 @@ async fn ipc_get_settings() -> Result<okkhor_ipc::settings::Settings, UiError> {
 
 #[tauri::command]
 async fn ipc_update_settings(
+    app: AppHandle,
     patch: okkhor_ipc::settings::SettingsPatch,
 ) -> Result<okkhor_ipc::settings::Settings, UiError> {
     // `patch` deserialization rejects malformed shapes before we run; unknown
@@ -232,15 +233,60 @@ async fn ipc_update_settings(
     #[cfg(windows)]
     {
         let mut client = connect().await?;
-        client
+        let updated = client
             .settings_update(&patch)
             .await
-            .map_err(|e| map_client_error(&e))
+            .map_err(|e| map_client_error(&e))?;
+        apply_quickbar_settings(&app, &patch, &updated);
+        // Refresh the bar/status queries immediately (opacity, mode, encoding)
+        // instead of waiting for the next poll.
+        let _ = app.emit("okkhor:state-changed", ());
+        Ok(updated)
     }
     #[cfg(not(windows))]
     {
-        let _ = patch;
+        let _ = (&app, &patch);
         Err(UiError::daemon_unavailable())
+    }
+}
+
+/// Apply quick-bar chrome fields immediately after a Settings save instead
+/// of requiring a restart. The daemon has already persisted them; this only
+/// mirrors the new values onto the live bar window.
+#[cfg(windows)]
+fn apply_quickbar_settings(
+    app: &AppHandle,
+    patch: &okkhor_ipc::settings::SettingsPatch,
+    updated: &okkhor_ipc::settings::Settings,
+) {
+    let Some(bar) = app.get_webview_window("quickbar") else {
+        return;
+    };
+    if patch.quickbar_collapsed.is_some() {
+        apply_bar_chrome(&bar, updated.quickbar_collapsed);
+    }
+    if patch.quickbar_x.is_some() || patch.quickbar_y.is_some() {
+        match (updated.quickbar_x, updated.quickbar_y) {
+            (Some(x), Some(y)) => {
+                let _ =
+                    bar.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x, y }));
+            }
+            _ => place_quickbar_top_right(&bar),
+        }
+    }
+    if let Some(visible) = patch.quickbar_visible {
+        if visible {
+            if !bar_is_on_screen(&bar) {
+                place_quickbar_top_right(&bar);
+            }
+            show_bar_noactivate(&bar);
+        } else if let Ok(hwnd) = bar.hwnd() {
+            // Shown with raw ShowWindow, so Tauri's visibility state can still
+            // read hidden and skip `bar.hide()`; hide natively like the button.
+            quickbar::native::hide(hwnd);
+        } else {
+            let _ = bar.hide();
+        }
     }
 }
 
