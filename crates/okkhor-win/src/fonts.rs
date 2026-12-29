@@ -487,17 +487,31 @@ pub trait FontInstallationProbe {
 
 /// Registry-backed [`FontInstallationProbe`]: scans HKCU then HKLM
 /// `Software\Microsoft\Windows NT\CurrentVersion\Fonts` for a value named
-/// `<family> (...)` and resolves its file against `%WINDIR%\Fonts`
-/// (or an absolute path). Off Windows it reports nothing installed.
+/// `<family> (...)` and resolves its file. Per-user fonts register a bare
+/// file name that lives in `%LOCALAPPDATA%\Microsoft\Windows\Fonts`; machine
+/// entries and legacy per-user entries resolve against `%WINDIR%\Fonts`
+/// (absolute paths must exist). Off Windows it reports nothing installed.
 pub struct SystemFontProbe;
 
 impl FontInstallationProbe for SystemFontProbe {
     fn installed_font_file(&self, family: &str) -> Option<PathBuf> {
         #[cfg(windows)]
         {
-            scan_fonts_key(windows::Win32::System::Registry::HKEY_CURRENT_USER, family).or_else(
-                || scan_fonts_key(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, family),
+            // HKCU per-user installs (our fonts install path) write a bare
+            // file name relative to the user Fonts directory, not %WINDIR%.
+            let user_fonts = user_fonts_dir().ok();
+            scan_fonts_key(
+                windows::Win32::System::Registry::HKEY_CURRENT_USER,
+                family,
+                user_fonts.as_deref(),
             )
+            .or_else(|| {
+                scan_fonts_key(
+                    windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+                    family,
+                    None,
+                )
+            })
         }
         #[cfg(not(windows))]
         {
@@ -518,8 +532,14 @@ fn font_value_belongs_to_family(value_name: &str, family: &str) -> bool {
 
 /// Scan one `Fonts` registry root for a value named `<family> (...)`
 /// and resolve its file. Read-only; `None` on any failure.
+/// `preferred_bare_dir` is the user Fonts directory for HKCU (per-user
+/// registrations use bare file names relative to it); HKLM passes `None`.
 #[cfg(windows)]
-fn scan_fonts_key(root: windows::Win32::System::Registry::HKEY, family: &str) -> Option<PathBuf> {
+fn scan_fonts_key(
+    root: windows::Win32::System::Registry::HKEY,
+    family: &str,
+    preferred_bare_dir: Option<&Path>,
+) -> Option<PathBuf> {
     use windows::Win32::System::Registry::{KEY_QUERY_VALUE, RegOpenKeyExW};
 
     // SAFETY: the root and subkey are valid, `key` points to valid local
@@ -544,20 +564,27 @@ fn scan_fonts_key(root: windows::Win32::System::Registry::HKEY, family: &str) ->
         if file.is_empty() {
             continue;
         }
-        if let Some(path) = resolve_font_file(&file) {
+        if let Some(path) = resolve_font_file(&file, preferred_bare_dir) {
             return Some(path);
         }
     }
     None
 }
 
-/// Resolve a registry font-file reference: absolute paths must exist;
-/// bare file names resolve against `%WINDIR%\Fonts` and must exist.
+/// Resolve a registry font-file reference: absolute paths must exist; bare
+/// file names resolve against `preferred_bare_dir` first (the per-user Fonts
+/// directory for HKCU entries), then `%WINDIR%\Fonts`, and must exist.
 #[cfg(windows)]
-fn resolve_font_file(file: &str) -> Option<PathBuf> {
+fn resolve_font_file(file: &str, preferred_bare_dir: Option<&Path>) -> Option<PathBuf> {
     let direct = PathBuf::from(file);
     if direct.is_absolute() {
         return direct.is_file().then_some(direct);
+    }
+    if let Some(dir) = preferred_bare_dir {
+        let candidate = dir.join(file);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
     let windir = std::env::var_os("WINDIR")?;
     let candidate = PathBuf::from(windir).join("Fonts").join(file);
@@ -1398,6 +1425,33 @@ mod tests {
         fn installed_font_file(&self, family: &str) -> Option<PathBuf> {
             self.files.get(&family.to_ascii_lowercase()).cloned()
         }
+    }
+
+    #[test]
+    fn per_user_registry_bare_name_resolves_in_user_fonts() {
+        let dir = temp_dir("user-probe");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = write_font(
+            &dir,
+            "NotoSansBengali.ttf",
+            &sfnt_with_family("Noto Sans Bengali"),
+        );
+        // Bare HKCU-style registry data resolves against the per-user Fonts
+        // directory, not %WINDIR%\Fonts.
+        assert_eq!(
+            super::resolve_font_file("NotoSansBengali.ttf", Some(&dir)),
+            Some(path.clone())
+        );
+        assert_eq!(
+            super::resolve_font_file("definitely-missing-font.ttf", Some(&dir)),
+            None
+        );
+        // Absolute entries must point at a real file.
+        assert_eq!(
+            super::resolve_font_file(&path.to_string_lossy(), None),
+            Some(path)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

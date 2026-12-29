@@ -21,6 +21,14 @@ Versioning once it reaches 1.0.
 - **1.0.x owner QA checklist** added at `docs/qa/1.0.6-checklist.md` covering
   autostart, hotkeys, quick bar, fonts, popup safety, and real-key baseline.
 
+### Fixed
+
+- **Per-user font detection.** The font probe resolved bare per-user registry
+  file names against `%WINDIR%\Fonts`, so fonts installed for the current
+  account (SutonnyMJ, Noto Sans Bengali) were still reported "not installed"
+  and the popup could ignore them. HKCU entries now resolve against
+  `%LOCALAPPDATA%\Microsoft\Windows\Fonts` first.
+
 ### Changed
 
 - Settings' font controls moved from a collapsed "Advanced: fonts" block to a
