@@ -22,6 +22,8 @@
 mod error;
 mod quickbar;
 
+use std::path::{Path, PathBuf};
+
 use error::{map_client_error, read_session_token_hex, UiError};
 use quickbar::QuickbarState;
 use tauri::{AppHandle, Emitter, Manager};
@@ -221,6 +223,180 @@ async fn ipc_get_settings() -> Result<okkhor_ipc::settings::Settings, UiError> {
     {
         Err(UiError::daemon_unavailable())
     }
+}
+
+/// One bundled font row for Settings → Fonts. Static metadata only; never
+/// includes filesystem paths.
+#[derive(serde::Serialize)]
+struct FontInfo {
+    file_name: String,
+    family: String,
+    role: String,
+    staged: bool,
+    installed: bool,
+}
+
+/// Outcome of a one-click bundled-font install pass.
+#[derive(serde::Serialize)]
+struct FontInstallSummary {
+    installed: usize,
+    already_installed: usize,
+    failed: Vec<String>,
+}
+
+/// Outcome of removing one per-user font.
+#[derive(serde::Serialize)]
+struct FontRemoval {
+    removed_file: bool,
+    removed_registration: bool,
+    removed_resource: bool,
+}
+
+/// Staged-font directory next to `Okkhor.exe`, then the portable `fonts`
+/// sibling, then the development checkout's `assets/fonts`. Mirrors the
+/// daemon's lookup so both processes agree on the bundled file set.
+fn locate_fonts_dir() -> PathBuf {
+    let exe_fonts = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.join("fonts")))
+        .unwrap_or_else(|| PathBuf::from("fonts"));
+    if exe_fonts.is_dir() {
+        return exe_fonts;
+    }
+    let parent_fonts = std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.parent()
+                .and_then(Path::parent)
+                .map(|root| root.join("fonts"))
+        })
+        .unwrap_or_else(|| PathBuf::from("fonts"));
+    if parent_fonts.is_dir() {
+        return parent_fonts;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cursor = exe.parent().map(Path::to_path_buf);
+        for _ in 0..8 {
+            if let Some(dir) = cursor {
+                let candidate = dir.join("assets").join("fonts");
+                if candidate.is_dir() {
+                    return candidate;
+                }
+                cursor = dir.parent().map(Path::to_path_buf);
+            } else {
+                break;
+            }
+        }
+    }
+    let cwd_candidate = std::env::current_dir()
+        .map(|dir| dir.join("assets").join("fonts"))
+        .unwrap_or_else(|_| PathBuf::from("assets").join("fonts"));
+    if cwd_candidate.is_dir() {
+        cwd_candidate
+    } else {
+        exe_fonts
+    }
+}
+
+/// Font family display name: the staged file's own name table when present,
+/// else the file stem. Never a path.
+fn display_family(dir: &Path, file_name: &str) -> String {
+    let staged = dir.join(file_name);
+    if let Ok(bytes) = std::fs::read(&staged) {
+        if let Some(family) = okkhor_win::font_family_name(&bytes) {
+            return family;
+        }
+    }
+    Path::new(file_name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(file_name)
+        .to_owned()
+}
+
+fn collect_fonts_status() -> Vec<FontInfo> {
+    let dir = locate_fonts_dir();
+    okkhor_win::list_bundled_fonts(&dir)
+        .into_iter()
+        .map(|font| {
+            let family = display_family(&dir, font.file_name);
+            let installed = okkhor_win::is_font_installed(&family);
+            FontInfo {
+                file_name: font.file_name.to_owned(),
+                family,
+                role: font.role.as_str().to_owned(),
+                staged: font.present,
+                installed,
+            }
+        })
+        .collect()
+}
+
+/// Install every staged bundled font for the current user (idempotent,
+/// no admin). Missing or failing files are reported by name only.
+fn install_all_staged_fonts() -> FontInstallSummary {
+    let dir = locate_fonts_dir();
+    let mut summary = FontInstallSummary {
+        installed: 0,
+        already_installed: 0,
+        failed: Vec::new(),
+    };
+    for (file_name, _) in okkhor_win::BUNDLED_FONTS {
+        let source = dir.join(file_name);
+        if !source.is_file() {
+            summary.failed.push((*file_name).to_owned());
+            continue;
+        }
+        match okkhor_win::install_font_per_user(&source) {
+            Ok(done) => {
+                if done.already_installed {
+                    summary.already_installed += 1;
+                } else {
+                    summary.installed += 1;
+                }
+            }
+            Err(_) => summary.failed.push((*file_name).to_owned()),
+        }
+    }
+    summary
+}
+
+/// Bundled font status for Settings → Fonts (read-only, per-user registry).
+#[tauri::command]
+async fn fonts_status() -> Result<Vec<FontInfo>, UiError> {
+    tauri::async_runtime::spawn_blocking(collect_fonts_status)
+        .await
+        .map_err(|_| UiError::internal())
+}
+
+/// Install the bundled fonts for the current user (no admin required).
+#[tauri::command]
+async fn fonts_install() -> Result<FontInstallSummary, UiError> {
+    tauri::async_runtime::spawn_blocking(install_all_staged_fonts)
+        .await
+        .map_err(|_| UiError::internal())
+}
+
+/// Remove one bundled font installed for the current user. Only names from
+/// the bundled allowlist are accepted; arbitrary paths are rejected.
+#[tauri::command]
+async fn fonts_uninstall(name: String) -> Result<FontRemoval, UiError> {
+    if !okkhor_win::BUNDLED_FONTS
+        .iter()
+        .any(|(bundled, _)| *bundled == name)
+    {
+        return Err(UiError::internal());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        okkhor_win::uninstall_font_per_user(&name).map(|removed| FontRemoval {
+            removed_file: removed.removed_file,
+            removed_registration: removed.removed_registration,
+            removed_resource: removed.removed_resource,
+        })
+    })
+    .await
+    .map_err(|_| UiError::internal())?
+    .map_err(|_| UiError::internal())
 }
 
 #[tauri::command]
@@ -1725,6 +1901,14 @@ fn main() {
                 let _ = okkhor_win::spawn_settings_show_listener(move || {
                     let _ = show_main_at(&handle, "/settings");
                 });
+                // Zero-config fonts (ADR 0014): install the bundled Bengali
+                // fonts for this user once in the background. Idempotent, no
+                // admin, and off the typing/UI path.
+                let _ = std::thread::Builder::new()
+                    .name("okkhor-fonts".to_owned())
+                    .spawn(|| {
+                        let _ = install_all_staged_fonts();
+                    });
             }
             if bar_only {
                 // Bar-only launch: style + position first, then show the bar
@@ -1846,6 +2030,9 @@ fn main() {
             quickadd_open,
             quickadd_close,
             ipc_words_preview,
+            fonts_status,
+            fonts_install,
+            fonts_uninstall,
             quickbar_quit,
             check_update,
             install_update

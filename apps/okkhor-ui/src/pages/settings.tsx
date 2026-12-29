@@ -125,6 +125,132 @@ function QuickbarPosition({
   );
 }
 
+function fontRoleLabel(role: string): string {
+  switch (role) {
+    case "unicode-ui":
+      return "Unicode UI";
+    case "bijoy-ansi":
+      return "Bijoy (ANSI)";
+    default:
+      return "Fallback";
+  }
+}
+
+/**
+ * Per-user bundled font manager (ADR 0014 §4). The shell installs the staged
+ * fonts for the current account in the background at launch; this panel shows
+ * the real registry state, allows a manual reinstall, and can remove a font
+ * for this account only (no admin, no machine-wide change).
+ */
+function FontsManager() {
+  const queryClient = useQueryClient();
+  const statusQuery = useQuery({
+    queryKey: ["fonts-status"],
+    queryFn: () => api.fontsStatus(),
+    retry: false,
+    staleTime: 30_000,
+  });
+  const install = useMutation({
+    mutationFn: () => api.fontsInstall(),
+    onSuccess: (summary) => {
+      void queryClient.invalidateQueries({ queryKey: ["fonts-status"] });
+      if (summary.failed.length > 0) {
+        toast.error(
+          `Installed ${summary.installed + summary.already_installed} font(s); failed: ${summary.failed.join(", ")}`,
+        );
+      } else if (summary.installed > 0) {
+        toast.success(`Installed ${summary.installed} font(s).`);
+      } else {
+        toast.success("Fonts are already installed.");
+      }
+    },
+    onError: () => toast.error("Could not install the bundled fonts."),
+  });
+  const uninstall = useMutation({
+    mutationFn: (fileName: string) => api.fontsUninstall(fileName),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["fonts-status"] });
+      toast.success("Font removed for this account.");
+    },
+    onError: () => toast.error("Could not remove the font."),
+  });
+  const fonts = statusQuery.data ?? [];
+  const staged = fonts.filter((font) => font.staged);
+  const allInstalled = staged.length > 0 && staged.every((font) => font.installed);
+  return (
+    <div className="grid gap-3 rounded-lg border border-neutral-200 p-4 dark:border-neutral-800">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold">Installed for this Windows account</h3>
+          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+            Per-user install, no administrator needed. Applying the Bijoy
+            font here makes it available in Word and other apps; pick the same
+            font there when output encoding is Bijoy.
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={install.isPending || statusQuery.isError || staged.length === 0}
+          onClick={() => install.mutate()}
+        >
+          {install.isPending
+            ? "Installing…"
+            : allInstalled
+              ? "Reinstall fonts"
+              : "Install bundled fonts"}
+        </Button>
+      </div>
+      {statusQuery.isPending ? (
+        <p className="text-xs text-neutral-500 dark:text-neutral-400">
+          Checking installed fonts…
+        </p>
+      ) : statusQuery.isError ? (
+        <p className="text-xs text-neutral-500 dark:text-neutral-400">
+          Font status is unavailable.
+        </p>
+      ) : (
+        <ul className="grid gap-2" aria-label="Bundled fonts">
+          {fonts.map((font) => (
+            <li
+              key={font.file_name}
+              className="flex flex-wrap items-center justify-between gap-2 text-sm"
+            >
+              <span className="min-w-0">
+                <span className="font-medium">{font.family}</span>
+                <span className="ml-2 text-xs text-neutral-500 dark:text-neutral-400">
+                  {fontRoleLabel(font.role)}
+                </span>
+              </span>
+              <span className="flex items-center gap-2">
+                <span className="text-xs text-neutral-500 dark:text-neutral-400">
+                  {!font.staged
+                    ? "Not staged"
+                    : font.installed
+                      ? "Installed"
+                      : "Not installed"}
+                </span>
+                {font.installed && font.staged ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={uninstall.isPending}
+                    onClick={() => uninstall.mutate(font.file_name)}
+                  >
+                    Uninstall
+                  </Button>
+                ) : null}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 const AI_SOURCE_LIMIT = 20_000;
 const AI_POLL_MS = 600;
 
@@ -990,63 +1116,70 @@ export default function SettingsPage({ readOnly }: { readOnly: boolean }) {
         enabledOnSave={watch("ai_enabled") ?? false}
       />
 
-      {/* Advanced fonts: collapsed by default; no font picker on first run. */}
-      <details className="rounded-lg border border-neutral-200 dark:border-neutral-800">
-        <summary className="cursor-pointer px-5 py-3 text-sm font-medium">
-          Advanced: fonts
-        </summary>
-        <div className="grid gap-4 border-t border-neutral-200 p-5 sm:grid-cols-2 dark:border-neutral-800">
-          <Field>
-            <Label htmlFor="font_unicode">Unicode font</Label>
-            <Controller
-              name="font_unicode"
-              control={control}
-              render={({ field }) => (
-                <Select value={field.value} onValueChange={field.onChange} disabled={readOnly}>
-                  <SelectTrigger id="font_unicode">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="kalpurush">Kalpurush</SelectItem>
-                    <SelectItem value="siyam-rupali">Siyam Rupali</SelectItem>
-                    <SelectItem value="noto-sans-bengali">Noto Sans Bengali</SelectItem>
-                  </SelectContent>
-                </Select>
-              )}
-            />
-            <FieldError message={errors.font_unicode?.message} />
-          </Field>
-          <Field>
-            <Label htmlFor="font_bijoy">Bijoy font</Label>
-            <Controller
-              name="font_bijoy"
-              control={control}
-              render={({ field }) => (
-                <Select value={field.value} onValueChange={field.onChange} disabled={readOnly}>
-                  <SelectTrigger id="font_bijoy">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="sutonnymj">SutonnyMJ</SelectItem>
-                    <SelectItem value="kalpurush-ansi">Kalpurush ANSI</SelectItem>
-                  </SelectContent>
-                </Select>
-              )}
-            />
-            <FieldError message={errors.font_bijoy?.message} />
-          </Field>
-          <Field>
-            <Label htmlFor="font_family">Custom font family (optional)</Label>
-            <Input
-              id="font_family"
-              placeholder="Leave empty for default"
-              disabled={readOnly}
-              {...register("font_family")}
-            />
-            <FieldError message={errors.font_family?.message} />
-          </Field>
-        </div>
-      </details>
+      <Card>
+        <CardHeader>
+          <CardTitle>Fonts</CardTitle>
+          <CardDescription>
+            Bundled Bengali fonts install per user in the background. The
+            Unicode font (or custom family, when installed) is used by the
+            suggestion popup.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field>
+              <Label htmlFor="font_unicode">Unicode font</Label>
+              <Controller
+                name="font_unicode"
+                control={control}
+                render={({ field }) => (
+                  <Select value={field.value} onValueChange={field.onChange} disabled={readOnly}>
+                    <SelectTrigger id="font_unicode">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="kalpurush">Kalpurush</SelectItem>
+                      <SelectItem value="siyam-rupali">Siyam Rupali</SelectItem>
+                      <SelectItem value="noto-sans-bengali">Noto Sans Bengali</SelectItem>
+                    </SelectContent>
+                  </Select>
+                )}
+              />
+              <FieldError message={errors.font_unicode?.message} />
+            </Field>
+            <Field>
+              <Label htmlFor="font_bijoy">Bijoy font</Label>
+              <Controller
+                name="font_bijoy"
+                control={control}
+                render={({ field }) => (
+                  <Select value={field.value} onValueChange={field.onChange} disabled={readOnly}>
+                    <SelectTrigger id="font_bijoy">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="sutonnymj">SutonnyMJ</SelectItem>
+                      <SelectItem value="kalpurush-ansi">Kalpurush ANSI</SelectItem>
+                    </SelectContent>
+                  </Select>
+                )}
+              />
+              <FieldError message={errors.font_bijoy?.message} />
+            </Field>
+            <Field>
+              <Label htmlFor="font_family">Custom font family (optional)</Label>
+              <Input
+                id="font_family"
+                placeholder="Leave empty for default"
+                disabled={readOnly}
+                {...register("font_family")}
+              />
+              <FieldError message={errors.font_family?.message} />
+            </Field>
+          </div>
+          <FontsManager />
+        </CardContent>
+      </Card>
 
       <div className="sticky bottom-0 flex items-center gap-2 border-t border-neutral-200 bg-white/95 py-3 backdrop-blur lg:col-span-2 dark:border-neutral-800 dark:bg-neutral-950/95">
         <Button type="submit" disabled={readOnly || isSubmitting || !isDirty}>

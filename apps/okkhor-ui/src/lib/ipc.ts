@@ -101,6 +101,29 @@ export interface AiStatusInfo {
   active_jobs: number;
 }
 
+/** One bundled font row for Settings → Fonts (no filesystem paths). */
+export interface FontInfo {
+  file_name: string;
+  family: string;
+  role: string;
+  staged: boolean;
+  installed: boolean;
+}
+
+/** Result of installing the bundled fonts for the current user. */
+export interface FontInstallSummary {
+  installed: number;
+  already_installed: number;
+  failed: string[];
+}
+
+/** Result of removing one per-user font. */
+export interface FontRemoval {
+  removed_file: boolean;
+  removed_registration: boolean;
+  removed_resource: boolean;
+}
+
 /** `ai.poll` result (ADR 0018 §5); serde-tagged by `state`. */
 export type AiJobState =
   | { state: "pending" }
@@ -222,6 +245,15 @@ export const api = {
   },
   quickbarQuit(): Promise<void> {
     return invoke<void>("quickbar_quit");
+  },
+  fontsStatus(): Promise<FontInfo[]> {
+    return invoke<FontInfo[]>("fonts_status");
+  },
+  fontsInstall(): Promise<FontInstallSummary> {
+    return invoke<FontInstallSummary>("fonts_install");
+  },
+  fontsUninstall(fileName: string): Promise<FontRemoval> {
+    return invoke<FontRemoval>("fonts_uninstall", { name: fileName });
   },
   checkUpdate(): Promise<UpdateInfo> {
     return invoke<UpdateInfo>("check_update");

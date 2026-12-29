@@ -106,9 +106,16 @@ redistributable. Prefer the static UI.
 ## Signing
 
 Status: the signing **hook** exists (`scripts/sign-artifact.ps1` and the
-`build-beta.ps1` options above). No certificate is configured in this
+`build-beta.ps1` options above). No trusted certificate is configured in this
 repository, so a build made without one is unsigned and `BUILD-INFO.json`
 reports `"signed": false`. That is not a 1.0 signed release.
+
+The hook was smoke-tested on 2026-12-30 with a temporary self-signed
+certificate in `CurrentUser\My` and the Windows SDK `signtool.exe`: the
+sign/timestamp path succeeded and `/pa` verification failed only with the
+expected untrusted-root error; the temporary certificate and test copy were
+removed. A publicly trusted Authenticode certificate is still required for a
+real signed release.
 
 - Sign `Okkhor.exe`, `bin\okkhor-engine.exe`, and `bin\okkhor-worker.exe`.
 - Use a publicly trusted Authenticode certificate (OV or EV). Use a PFX or a

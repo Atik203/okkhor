@@ -3,6 +3,31 @@
 All notable changes to Okkhor are recorded here. The project follows Semantic
 Versioning once it reaches 1.0.
 
+## [1.0.6] - 2026-12-30
+
+### Added
+
+- **Per-user bundled font installation.** Every launch installs the four
+  bundled Bengali fonts for the current Windows account in the background
+  (idempotent, no admin, off the typing path): Kalpurush, SutonnyMJ,
+  Kalpurush ANSI, and Noto Sans Bengali. Settings → Fonts now shows each
+  family's staged/installed state, has one-click "Install bundled fonts" /
+  "Reinstall fonts", and per-font "Uninstall" that removes only this
+  account's copy (file + registry + session font resource).
+- **Signing readiness recorded:** the Authenticode signing hook was
+  smoke-tested with a temporary self-signed certificate (signed + timestamped;
+  `/pa` fails with the expected untrusted root; test cert removed). A publicly
+  trusted certificate is still required for a signed release.
+- **1.0.x owner QA checklist** added at `docs/qa/1.0.6-checklist.md` covering
+  autostart, hotkeys, quick bar, fonts, popup safety, and real-key baseline.
+
+### Changed
+
+- Settings' font controls moved from a collapsed "Advanced: fonts" block to a
+  visible Fonts card with live install status; the Unicode font/custom family
+  continues to drive the popup, and installed Bijoy fonts are selectable in
+  documents for Bijoy output.
+
 ## [1.0.5] - 2026-12-30
 
 ### Fixed

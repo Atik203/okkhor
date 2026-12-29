@@ -64,8 +64,12 @@ WebView (React) ──invoke──▶ src-tauri (Rust commands) ──named pipe
 | `#/about` | About | versions, data locations, privacy summary, licenses pointer |
 
 Unknown hashes fall back to `#/` (status). First run shows no wizard and no
-font picker: fonts install per-user in the background (Kalpurush default, F9
-toggle) and the advanced Fonts section on the settings page stays collapsed.
+font picker modal: the bundled Bengali fonts install per user in the background
+(Kalpurush, SutonnyMJ, Kalpurush ANSI, Noto Sans Bengali; no admin). Settings
+has a visible Fonts card with per-font installed state, one-click reinstall,
+and per-account uninstall; the Unicode font / custom family drives the
+suggestion popup while installed, and the installed Bijoy fonts are available
+in Word and other apps for Bijoy-encoded documents.
 
 ## Build / dev / test
 
